@@ -3,11 +3,11 @@
 ## Result storage
 
 Generated results are stored outside the Git working tree. The default is
-`~/storge/Protein`, resolved by `scripts/paths.py`. Set `AF_BIAS_RESULTS_DIR`
+`~/storage/Protein`, resolved by `scripts/paths.py`. Set `AF_BIAS_RESULTS_DIR`
 to override it for all analysis and verification scripts:
 
 ```bash
-export AF_BIAS_RESULTS_DIR="$HOME/storge/Protein"
+export AF_BIAS_RESULTS_DIR="$HOME/storage/Protein"
 ```
 
 `trace_colabfold.py` delegates its final result-directory argument to the

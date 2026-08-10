@@ -8,8 +8,8 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 RESULTS_ROOT = Path(
-    os.environ.get("AF_BIAS_RESULTS_DIR", "~/storge/Protein")
-).expanduser().resolve()
+    os.environ.get("AF_BIAS_RESULTS_DIR", "~/storage/Protein")
+).expanduser().absolute()
 
 
 def ensure_results_root() -> Path:

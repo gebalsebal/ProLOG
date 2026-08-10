@@ -7,7 +7,7 @@
 
 코드는 Git 저장소에 보관하지만 MSA, 기준 구조, 로그, 모델 출력과 그림은
 `.gitignore`로 제외합니다. 생성 결과의 기본 저장 위치는 Git 작업 트리 밖인
-`~/storge/Protein`입니다.
+`~/storage/Protein`입니다.
 
 ## 1. 디렉터리
 
@@ -26,7 +26,7 @@ AF_bias/
   data/                   # Git 제외, MSA/기준 구조/저자 데이터
   logs/                   # Git 제외
 
-~/storge/Protein/         # Git 제외, 모든 예측/분석 결과
+~/storage/Protein/        # Git 제외, 모든 예측/분석 결과
   baseline/
   recycle_trace/
   msa_replay/
@@ -86,18 +86,18 @@ conda activate ESMFold
 `scripts/paths.py`의 기본 결과 경로는 다음과 같습니다.
 
 ```text
-/home/tmluser2/storge/Protein
+/home/tmluser2/storage/Protein
 ```
 
 기본값을 명시하거나 다른 위치로 변경하려면:
 
 ```bash
-export AF_BIAS_RESULTS_DIR="$HOME/storge/Protein"
+export AF_BIAS_RESULTS_DIR="$HOME/storage/Protein"
 mkdir -p "$AF_BIAS_RESULTS_DIR"
 ```
 
 모든 `analyze_*.py`, `test_*.py`, `final_verify.py`는 이 환경변수를
-공통으로 사용합니다. 변수 미설정 시에도 `~/storge/Protein`을 사용합니다.
+공통으로 사용합니다. 변수 미설정 시에도 `~/storage/Protein`을 사용합니다.
 
 ColabFold/trace 실행은 출력 디렉터리를 명령행 인자로 받으므로 해당 인자에도
 `$AF_BIAS_RESULTS_DIR`을 사용해야 합니다.
@@ -189,7 +189,7 @@ DSSP 분류에는 별도 설치 없이 `scripts/pydssp_numpy_local.py`를 사용
 이는 예비 baseline이며 단일 실행 내부의 recycle trace와 동일하지 않습니다.
 
 ```bash
-export AF_BIAS_RESULTS_DIR="${AF_BIAS_RESULTS_DIR:-$HOME/storge/Protein}"
+export AF_BIAS_RESULTS_DIR="${AF_BIAS_RESULTS_DIR:-$HOME/storage/Protein}"
 A3M=data/msa/raw/ecoli_RfaH_full_length.a3m
 
 for recycle in 0 1 2; do
@@ -339,22 +339,22 @@ python scripts/final_verify.py
 성공 시 다음 파일의 `status`가 `passed`입니다.
 
 ```text
-~/storge/Protein/final_verification.json
+~/storage/Protein/final_verification.json
 ```
 
 ## 13. 주요 결과 파일
 
 ```text
-~/storge/Protein/baseline_metrics.csv
-~/storge/Protein/recycle_trace_metrics.csv
-~/storge/Protein/msa_replay_metrics.csv
-~/storge/Protein/contact_scores.csv
-~/storge/Protein/expanded_metrics.csv
-~/storge/Protein/expanded_summary.json
-~/storge/Protein/recycle_delta_contact.png
-~/storge/Protein/expanded_state_heatmap.png
-~/storge/Protein/experiment_report.md
-~/storge/Protein/storage_manifest.json
+~/storage/Protein/baseline_metrics.csv
+~/storage/Protein/recycle_trace_metrics.csv
+~/storage/Protein/msa_replay_metrics.csv
+~/storage/Protein/contact_scores.csv
+~/storage/Protein/expanded_metrics.csv
+~/storage/Protein/expanded_summary.json
+~/storage/Protein/recycle_delta_contact.png
+~/storage/Protein/expanded_state_heatmap.png
+~/storage/Protein/experiment_report.md
+~/storage/Protein/storage_manifest.json
 ```
 
 ## 14. 주의사항
@@ -366,4 +366,5 @@ python scripts/final_verify.py
   서로 다를 수 있습니다.
 - 결과와 MSA는 Git에 포함하지 않습니다. `.gitignore`는 `AF_bias/data/`,
   `inputs/`, `logs/`, 외부 결과와 모델 가중치 형식을 제외합니다.
-- 결과 저장 경로의 디렉터리 이름은 요청된 표기 그대로 `storge`입니다.
+- `~/storage`는 서버의 `/DATA/tmluser2`를 가리키는 심볼릭 링크이므로 결과는
+  대용량 데이터 디스크에 저장됩니다.
