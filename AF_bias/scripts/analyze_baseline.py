@@ -18,10 +18,10 @@ import numpy as np
 from Bio.PDB import MMCIFParser, PDBParser
 
 from pydssp_numpy_local import assign as pydssp_assign
+from paths import PROJECT_ROOT as ROOT, RESULTS_ROOT, ensure_results_root
 
 
-ROOT = Path(__file__).resolve().parents[1]
-BASELINE = ROOT / "results/baseline"
+BASELINE = RESULTS_ROOT / "baseline"
 REFERENCE_MANIFEST = json.loads((ROOT / "data/references/reference_manifest.json").read_text())
 QUERY = "".join(
     line.strip()
@@ -124,6 +124,7 @@ def classify(row: dict[str, float]) -> str:
 
 
 def main() -> None:
+    ensure_results_root()
     fragments = BASELINE / "analysis_fragments"
     fragments.mkdir(parents=True, exist_ok=True)
     refs = {
@@ -155,11 +156,11 @@ def main() -> None:
             "model_type": "alphafold2_ptm",
             "model_name": "model_2",
             "seed": 3,
-            "unrelaxed_pdb": str(pdb.relative_to(ROOT)),
+            "unrelaxed_pdb": str(pdb.relative_to(RESULTS_ROOT)),
             "unrelaxed_pdb_sha256": sha256(pdb),
-            "raw_pickle": str(raw_pickle.relative_to(ROOT)),
+            "raw_pickle": str(raw_pickle.relative_to(RESULTS_ROOT)),
             "raw_pickle_sha256": sha256(raw_pickle),
-            "ranking_confidence_json": str(score_json.relative_to(ROOT)),
+            "ranking_confidence_json": str(score_json.relative_to(RESULTS_ROOT)),
             "mean_plddt": float(result["mean_plddt"]),
             "ptm": float(result["ptm"]),
             "average_ctd_plddt": float(np.mean(result["plddt"][114:162])),
@@ -195,9 +196,9 @@ def main() -> None:
         np.save(directory / "contact_probability_lt8A.npy", contact_probability)
         np.save(directory / "pae.npy", np.asarray(result["predicted_aligned_error"]))
         np.save(directory / "plddt.npy", np.asarray(result["plddt"]))
-        row["distogram_logits_file"] = str((directory / "distogram_logits.npy").relative_to(ROOT))
-        row["contact_probability_file"] = str((directory / "contact_probability_lt8A.npy").relative_to(ROOT))
-        row["pae_file"] = str((directory / "pae.npy").relative_to(ROOT))
+        row["distogram_logits_file"] = str((directory / "distogram_logits.npy").relative_to(RESULTS_ROOT))
+        row["contact_probability_file"] = str((directory / "contact_probability_lt8A.npy").relative_to(RESULTS_ROOT))
+        row["pae_file"] = str((directory / "pae.npy").relative_to(RESULTS_ROOT))
 
         row["classification"] = classify(row)  # type: ignore[arg-type]
         applied = {
@@ -237,7 +238,7 @@ def main() -> None:
         "raw_pickle", "raw_pickle_sha256", "ranking_confidence_json",
         "distogram_logits_file", "contact_probability_file", "pae_file",
     ]
-    with (ROOT / "results/baseline_metrics.csv").open("w", newline="") as handle:
+    with (RESULTS_ROOT / "baseline_metrics.csv").open("w", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=columns)
         writer.writeheader()
         writer.writerows(metrics)
@@ -250,7 +251,7 @@ def main() -> None:
     axis.set_title("RfaH CTD overlay (query residues 115-156)")
     axis.legend(fontsize=8)
     figure.tight_layout()
-    figure.savefig(ROOT / "results/baseline_structure_overlay.png", dpi=200)
+    figure.savefig(RESULTS_ROOT / "baseline_structure_overlay.png", dpi=200)
     plt.close(figure)
 
     x = np.arange(3)
@@ -267,7 +268,7 @@ def main() -> None:
         axis.legend(fontsize=8)
     figure.suptitle("Independent recycle-count baselines vs RfaH references")
     figure.tight_layout()
-    figure.savefig(ROOT / "results/recycle_vs_reference_similarity.png", dpi=200)
+    figure.savefig(RESULTS_ROOT / "recycle_vs_reference_similarity.png", dpi=200)
     plt.close(figure)
 
     methodology = {
@@ -279,7 +280,7 @@ def main() -> None:
         "classification": "alpha-like only when RMSD, TM-score, and DSSP majority all prefer alpha; beta-like only when all prefer beta; otherwise intermediate/mixed",
         "warning": "These are independent num_recycles=0/1/2 runs and are not yet a single-run per-recycle trace.",
     }
-    (ROOT / "results/baseline_methodology.json").write_text(json.dumps(methodology, indent=2) + "\n")
+    (RESULTS_ROOT / "baseline_methodology.json").write_text(json.dumps(methodology, indent=2) + "\n")
 
 
 if __name__ == "__main__":

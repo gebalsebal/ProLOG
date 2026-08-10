@@ -8,9 +8,7 @@ import json
 from pathlib import Path
 
 import numpy as np
-
-
-ROOT = Path(__file__).resolve().parents[1]
+from paths import RESULTS_ROOT
 
 
 def sha256(path: Path) -> str:
@@ -19,8 +17,8 @@ def sha256(path: Path) -> str:
 
 def main() -> None:
     for recycle in range(3):
-        source_dir = ROOT / f"results/recycle_trace/R{recycle}"
-        replay_trace = ROOT / f"results/msa_replay/MSA_R{recycle}.0/input_trace/R0"
+        source_dir = RESULTS_ROOT / f"recycle_trace/R{recycle}"
+        replay_trace = RESULTS_ROOT / f"msa_replay/MSA_R{recycle}.0/input_trace/R0"
         source_a3m = source_dir / "selected_msa.a3m"
         replay_a3m = replay_trace / "selected_msa.a3m"
         source_numeric = np.load(source_dir / "selected_msa_numeric.npy")

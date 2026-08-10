@@ -7,9 +7,7 @@ import csv
 import hashlib
 import json
 from pathlib import Path
-
-
-ROOT = Path(__file__).resolve().parents[1]
+from paths import PROJECT_ROOT as ROOT, RESULTS_ROOT, ensure_results_root
 
 
 def sha256(path: Path) -> str:
@@ -22,6 +20,7 @@ def csv_rows(path: Path) -> list[dict[str, str]]:
 
 
 def main() -> None:
+    ensure_results_root()
     inventory = json.loads((ROOT / "configs/environment_inventory.json").read_text())
     source_integrity: dict[str, object] = {}
     for filename, evidence in inventory["installed_source_evidence"].items():
@@ -49,15 +48,15 @@ def main() -> None:
         == sequence["query_sha256_ungapped_uppercase_sequence"]
     )
 
-    baseline = csv_rows(ROOT / "results/baseline_metrics.csv")
-    trace = csv_rows(ROOT / "results/recycle_trace_metrics.csv")
-    replay = csv_rows(ROOT / "results/msa_replay_metrics.csv")
-    expanded = csv_rows(ROOT / "results/expanded_metrics.csv")
+    baseline = csv_rows(RESULTS_ROOT / "baseline_metrics.csv")
+    trace = csv_rows(RESULTS_ROOT / "recycle_trace_metrics.csv")
+    replay = csv_rows(RESULTS_ROOT / "msa_replay_metrics.csv")
+    expanded = csv_rows(RESULTS_ROOT / "expanded_metrics.csv")
     assert [row["classification"] for row in baseline] == ["beta-like", "alpha-like", "alpha-like"]
     assert [row["classification"] for row in trace] == ["beta-like", "alpha-like", "alpha-like"]
     assert [row["classification"] for row in replay] == ["beta-like", "beta-like", "beta-like"]
     assert len(expanded) == 75
-    expanded_summary = json.loads((ROOT / "results/expanded_summary.json").read_text())
+    expanded_summary = json.loads((RESULTS_ROOT / "expanded_summary.json").read_text())
     assert expanded_summary["trajectory_count"] == 25
     assert expanded_summary["exact_beta_alpha_alpha_trajectories"] == 22
 
@@ -73,7 +72,7 @@ def main() -> None:
         "expanded_state_heatmap.png",
     ]
     for name in required_figures:
-        path = ROOT / "results" / name
+        path = RESULTS_ROOT / name
         assert path.is_file() and path.stat().st_size > 0, name
 
     report = {
@@ -81,6 +80,7 @@ def main() -> None:
         "query_length": len(query),
         "query_sequence_sha256": hashlib.sha256(query.encode()).hexdigest(),
         "raw_a3m_sha256": sha256(raw_a3m),
+        "results_root": str(RESULTS_ROOT),
         "site_packages_unchanged": all(x["unchanged"] for x in source_integrity.values()),
         "site_package_source_integrity": source_integrity,
         "classification_checks": {
@@ -94,7 +94,7 @@ def main() -> None:
         "zenodo_archived_msa_used": False,
         "reason_zenodo_not_used": "Current remote-MMseqs2 MSA reproduced both the recycle transition and all-beta exact-MSA replays.",
     }
-    (ROOT / "results/final_verification.json").write_text(json.dumps(report, indent=2) + "\n")
+    (RESULTS_ROOT / "final_verification.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))
 
 

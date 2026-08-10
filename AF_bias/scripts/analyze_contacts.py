@@ -15,6 +15,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from analyze_baseline import ROOT, softmax, structure_residues
+from paths import RESULTS_ROOT, ensure_results_root
 
 
 LENGTH = 162
@@ -96,7 +97,8 @@ def render_maps(
 
 
 def main() -> None:
-    masks_dir = ROOT / "results/contact_masks"
+    ensure_results_root()
+    masks_dir = RESULTS_ROOT / "contact_masks"
     masks_dir.mkdir(parents=True, exist_ok=True)
     refs = {
         "alpha": structure_residues(ROOT / "data/references/2OUG_C.cif", "C"),
@@ -118,10 +120,10 @@ def main() -> None:
     for name, values in masks.items():
         np.save(masks_dir / f"{name}.npy", values)
 
-    trace_base = ROOT / "results/recycle_trace/full_run"
+    trace_base = RESULTS_ROOT / "recycle_trace/full_run"
     trace_pickles = [next(trace_base.glob(f"*.r{i}.pickle")) for i in range(3)]
     replay_pickles = [
-        next((ROOT / f"results/msa_replay/MSA_R{i}.0").glob("*.r0.pickle"))
+        next((RESULTS_ROOT / f"msa_replay/MSA_R{i}.0").glob("*.r0.pickle"))
         for i in range(3)
     ]
     runs: list[tuple[str, str, Path]] = [
@@ -146,12 +148,12 @@ def main() -> None:
             "delta_contact": float(beta_values.mean() - alpha_values.mean()),
             "beta_unique_contact_count": int(beta_values.size),
             "alpha_unique_contact_count": int(alpha_values.size),
-            "distogram_pickle": str(path.relative_to(ROOT)),
+            "distogram_pickle": str(path.relative_to(RESULTS_ROOT)),
             "distogram_pickle_sha256": sha256(path),
         })
 
     columns = list(rows[0])
-    with (ROOT / "results/contact_scores.csv").open("w", newline="") as handle:
+    with (RESULTS_ROOT / "contact_scores.csv").open("w", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=columns)
         writer.writeheader()
         writer.writerows(rows)
@@ -159,22 +161,22 @@ def main() -> None:
     trace_labels = [f"R{i}" for i in range(3)]
     replay_labels = [f"MSA_R{i}.0" for i in range(3)]
     render_maps(
-        ROOT / "results/recycle_trace_distograms.png",
+        RESULTS_ROOT / "recycle_trace_distograms.png",
         [probabilities[x] for x in trace_labels], trace_labels,
         "Single-run recycle trace distograms (contact probability)",
     )
     render_maps(
-        ROOT / "results/msa_replay_distograms.png",
+        RESULTS_ROOT / "msa_replay_distograms.png",
         [probabilities[x] for x in replay_labels], replay_labels,
         "Exact-MSA zero-feedback replay distograms (contact probability)",
     )
     render_maps(
-        ROOT / "results/beta_specific_contact_overlay.png",
+        RESULTS_ROOT / "beta_specific_contact_overlay.png",
         [probabilities[x] for x in trace_labels], trace_labels,
         "β-specific reference contacts over recycle trace", beta_unique, "deepskyblue",
     )
     render_maps(
-        ROOT / "results/alpha_specific_contact_overlay.png",
+        RESULTS_ROOT / "alpha_specific_contact_overlay.png",
         [probabilities[x] for x in trace_labels], trace_labels,
         "α-specific reference contacts over recycle trace", alpha_unique, "orange",
     )
@@ -190,7 +192,7 @@ def main() -> None:
     axis.grid(alpha=0.25)
     axis.legend()
     figure.tight_layout()
-    figure.savefig(ROOT / "results/recycle_delta_contact.png", dpi=220)
+    figure.savefig(RESULTS_ROOT / "recycle_delta_contact.png", dpi=220)
     plt.close(figure)
 
     def pair_count(mask: np.ndarray) -> int:
