@@ -15,6 +15,13 @@ installed ColabFold CLI, so both explicit output arguments should use the same
 root, for example `--trace-output "$AF_BIAS_RESULTS_DIR/recycle_trace"` and
 `"$AF_BIAS_RESULTS_DIR/recycle_trace/full_run"`.
 
+The matched recycling-state factorial is stored under
+`$AF_BIAS_RESULTS_DIR/state_factorial`. `scripts/run_state_factorial.py` runs
+all eight F/Z combinations of `prev_pos`, `prev_pair`, and
+`prev_msa_first_row` at R1 and R2 while holding the processed feature slice and
+PRNG subkey fixed. The driver also verifies that the FFF endpoint exactly
+matches the full trajectory computed in the same Python process.
+
 ## Chosen approach
 
 Runtime monkey patching is used by `scripts/trace_colabfold.py`. The installed

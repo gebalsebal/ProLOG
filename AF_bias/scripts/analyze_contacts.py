@@ -21,6 +21,7 @@ from paths import RESULTS_ROOT, ensure_results_root
 LENGTH = 162
 CUTOFF_ANGSTROM = 8.0
 MIN_SEQUENCE_SEPARATION = 4  # author code removes |i-j| <= 3
+COMMON_CTD = set(range(115, 157))
 
 
 def sha256(path: Path) -> str:
@@ -51,6 +52,41 @@ def contact_mask(
                 mask[first - 1, second - 1] = True
                 mask[second - 1, first - 1] = True
     return mask
+
+
+def pseudo_beta_contact_mask(
+    residues: dict[int, object],
+    allowed_indices: set[int],
+    cutoff: float = CUTOFF_ANGSTROM,
+) -> np.ndarray:
+    """Build an AF2-distogram-compatible C-beta (C-alpha for glycine) mask."""
+    mask = np.zeros((LENGTH, LENGTH), dtype=bool)
+    indices = sorted(allowed_indices)
+    coordinates = {
+        index: residues[index]["CA" if residues[index].resname == "GLY" else "CB"].coord
+        for index in indices
+    }
+    for position, first in enumerate(indices):
+        for second in indices[position + 1:]:
+            if second - first < MIN_SEQUENCE_SEPARATION:
+                continue
+            if np.linalg.norm(coordinates[first] - coordinates[second]) < cutoff:
+                mask[first - 1, second - 1] = True
+                mask[second - 1, first - 1] = True
+    return mask
+
+
+def restrict_mask(mask: np.ndarray, scope: str) -> np.ndarray:
+    """Restrict contacts to CTD-internal or NTD-CTD interface pairs."""
+    residue_indices = np.arange(1, LENGTH + 1)
+    is_ctd = np.isin(residue_indices, sorted(COMMON_CTD))
+    if scope == "ctd_internal":
+        allowed = is_ctd[:, None] & is_ctd[None, :]
+    elif scope == "ntd_ctd_interface":
+        allowed = is_ctd[:, None] ^ is_ctd[None, :]
+    else:
+        raise ValueError(f"Unknown contact scope: {scope}")
+    return mask & allowed
 
 
 def pickle_contact_probability(path: Path) -> tuple[np.ndarray, np.ndarray]:
@@ -110,12 +146,29 @@ def main() -> None:
     common = alpha & beta
     alpha_unique = alpha & ~beta
     beta_unique = beta & ~alpha
+    alpha_unique_ctd = restrict_mask(alpha_unique, "ctd_internal")
+    beta_unique_ctd = restrict_mask(beta_unique, "ctd_internal")
+    alpha_unique_interface = restrict_mask(alpha_unique, "ntd_ctd_interface")
+    beta_unique_interface = restrict_mask(beta_unique, "ntd_ctd_interface")
+
+    pseudo_beta_alpha = pseudo_beta_contact_mask(refs["alpha"], common_observed)
+    pseudo_beta_beta = pseudo_beta_contact_mask(refs["beta"], common_observed)
+    pseudo_beta_alpha_unique = pseudo_beta_alpha & ~pseudo_beta_beta
+    pseudo_beta_beta_unique = pseudo_beta_beta & ~pseudo_beta_alpha
+    pseudo_beta_alpha_unique_ctd = restrict_mask(pseudo_beta_alpha_unique, "ctd_internal")
+    pseudo_beta_beta_unique_ctd = restrict_mask(pseudo_beta_beta_unique, "ctd_internal")
     masks = {
         "alpha_contacts": alpha,
         "beta_contacts": beta,
         "common_contacts": common,
         "alpha_unique_contacts": alpha_unique,
         "beta_unique_contacts": beta_unique,
+        "alpha_unique_ctd_internal_contacts": alpha_unique_ctd,
+        "beta_unique_ctd_internal_contacts": beta_unique_ctd,
+        "alpha_unique_ntd_ctd_interface_contacts": alpha_unique_interface,
+        "beta_unique_ntd_ctd_interface_contacts": beta_unique_interface,
+        "pseudo_beta_alpha_unique_ctd_internal_contacts": pseudo_beta_alpha_unique_ctd,
+        "pseudo_beta_beta_unique_ctd_internal_contacts": pseudo_beta_beta_unique_ctd,
     }
     for name, values in masks.items():
         np.save(masks_dir / f"{name}.npy", values)
@@ -140,6 +193,12 @@ def main() -> None:
         np.save(path.parent / "distogram_mode_distance.npy", mode_distance)
         beta_values = upper_values(probability, beta_unique)
         alpha_values = upper_values(probability, alpha_unique)
+        ctd_beta_values = upper_values(probability, beta_unique_ctd)
+        ctd_alpha_values = upper_values(probability, alpha_unique_ctd)
+        interface_beta_values = upper_values(probability, beta_unique_interface)
+        interface_alpha_values = upper_values(probability, alpha_unique_interface)
+        pseudo_beta_ctd_beta_values = upper_values(probability, pseudo_beta_beta_unique_ctd)
+        pseudo_beta_ctd_alpha_values = upper_values(probability, pseudo_beta_alpha_unique_ctd)
         rows.append({
             "run": label,
             "experiment": experiment,
@@ -148,6 +207,21 @@ def main() -> None:
             "delta_contact": float(beta_values.mean() - alpha_values.mean()),
             "beta_unique_contact_count": int(beta_values.size),
             "alpha_unique_contact_count": int(alpha_values.size),
+            "ctd_beta_unique_contact_score": float(ctd_beta_values.mean()),
+            "ctd_alpha_unique_contact_score": float(ctd_alpha_values.mean()),
+            "ctd_delta_contact": float(ctd_beta_values.mean() - ctd_alpha_values.mean()),
+            "ctd_beta_unique_contact_count": int(ctd_beta_values.size),
+            "ctd_alpha_unique_contact_count": int(ctd_alpha_values.size),
+            "interface_beta_unique_contact_score": float(interface_beta_values.mean()),
+            "interface_alpha_unique_contact_score": float(interface_alpha_values.mean()),
+            "interface_delta_contact": float(interface_beta_values.mean() - interface_alpha_values.mean()),
+            "interface_beta_unique_contact_count": int(interface_beta_values.size),
+            "interface_alpha_unique_contact_count": int(interface_alpha_values.size),
+            "pseudo_beta_ctd_beta_unique_contact_score": float(pseudo_beta_ctd_beta_values.mean()),
+            "pseudo_beta_ctd_alpha_unique_contact_score": float(pseudo_beta_ctd_alpha_values.mean()),
+            "pseudo_beta_ctd_delta_contact": float(
+                pseudo_beta_ctd_beta_values.mean() - pseudo_beta_ctd_alpha_values.mean()
+            ),
             "distogram_pickle": str(path.relative_to(RESULTS_ROOT)),
             "distogram_pickle_sha256": sha256(path),
         })
@@ -182,13 +256,13 @@ def main() -> None:
     )
 
     figure, axis = plt.subplots(figsize=(7.5, 4.5))
-    trace_delta = [float(row["delta_contact"]) for row in rows[:3]]
-    replay_delta = [float(row["delta_contact"]) for row in rows[3:]]
+    trace_delta = [float(row["ctd_delta_contact"]) for row in rows[:3]]
+    replay_delta = [float(row["ctd_delta_contact"]) for row in rows[3:]]
     axis.plot(range(3), trace_delta, "o-", linewidth=2, label="full recycle trace")
     axis.plot(range(3), replay_delta, "s--", linewidth=2, label="saved MSA, zero feedback")
     axis.axhline(0, color="black", linewidth=0.8)
     axis.set_xticks(range(3), ["R0", "R1", "R2"])
-    axis.set_ylabel("delta_contact = β score − α score")
+    axis.set_ylabel("CTD delta_contact = β score − α score")
     axis.grid(alpha=0.25)
     axis.legend()
     figure.tight_layout()
@@ -207,6 +281,10 @@ def main() -> None:
         "author_code": "data/author_code/AF2_benchmark/plots/figure_s12/coevolution_v_dist.py:13-78,196-198",
         "author_code_commit": (ROOT / "data/author_code/AF2_benchmark_commit.txt").read_text().strip(),
         "score_definition": "mean AF2 P(distance < 8A) over upper-triangle state-unique reference pairs",
+        "primary_score": "ctd_delta_contact using heavy-atom reference contacts with both residues in query 115-156",
+        "secondary_score": "interface_delta_contact using contacts with exactly one residue in query 115-156",
+        "sensitivity_score": "pseudo_beta_ctd_delta_contact using C-beta coordinates (C-alpha for glycine)",
+        "ctd_common_query_indices": sorted(COMMON_CTD),
         "pair_counts": {name: pair_count(mask) for name, mask in masks.items()},
         "missing_residue_guard": "Only jointly observed mapped residues were eligible, preventing absent 2OUG residues from becoming false beta-unique contacts.",
         "distogram_visualization": "sum softmax probability for bins with lower-edge value <8A; modal-distance arrays also saved",

@@ -300,7 +300,55 @@ python scripts/analyze_contacts.py
 | 단일 full-recycling trace | beta-like | alpha-like | alpha-like |
 | 선택 MSA의 독립 0-recycle replay | beta-like | beta-like | beta-like |
 
-## 11. 다중 모델/seed 확장
+## 11. Recycling state 2×2×2 인과 분해
+
+R1과 R2의 정확한 processed feature slice와 PRNG subkey를 고정하고,
+`prev_pos`, `prev_pair`, `prev_msa_first_row`를 각각 정상 full state(`F`) 또는
+canonical zero state(`Z`)로 교체합니다. 조건 코드는 이 순서의 세 문자입니다.
+
+```bash
+mkdir -p logs/state_factorial
+
+CUDA_VISIBLE_DEVICES=1 python scripts/run_state_factorial.py \
+  --factorial-output "$AF_BIAS_RESULTS_DIR/state_factorial" \
+  --source-a3m data/msa/raw/ecoli_RfaH_full_length.a3m \
+  --reference-trace "$AF_BIAS_RESULTS_DIR/recycle_trace" \
+  data/msa/raw/ecoli_RfaH_full_length.a3m \
+  "$AF_BIAS_RESULTS_DIR/state_factorial_driver" \
+  --data /DATA/tmluser2/Protein/ColabFold/models \
+  --model-type alphafold2_ptm \
+  --model-order 2 \
+  --num-models 1 \
+  --random-seed 3 \
+  --num-seeds 1 \
+  --num-recycle 2 \
+  --max-msa 512:5120 \
+  --num-relax 0 \
+  --save-all \
+  --save-recycles \
+  2>&1 | tee logs/state_factorial/model2_seed3.log
+
+python scripts/test_state_factorial.py
+python scripts/analyze_state_factorial.py
+```
+
+CTD 내부 contact만 사용한 주 점수는
+`S_beta-alpha = mean(P_beta) - mean(P_alpha)`입니다. 양수는 beta 편향,
+음수는 alpha 편향입니다.
+
+model 2, seed 3의 탐색적 결과:
+
+- R1: `prev_pair` 제거 시 beta-like로 돌아갔지만 pair 단독 contact recovery는
+  0.38이었습니다. `prev_pair + prev_msa_first_row` 조합은 1.14 recovery로
+  초기 alpha 전환을 재현했습니다.
+- R2: `prev_pair` 단독 조건이 0.997 recovery로 alpha-like를 재현했고,
+  `prev_pair` 제거 조건은 0.236 recovery의 intermediate였습니다.
+- `prev_pos` 제거는 R1/R2의 alpha-like 결과를 보존했습니다.
+
+이는 단일 model/seed에서의 필요성·충분성 **후보** 결과입니다. 일반적인 회로로
+주장하려면 여러 seed와 model weight에서 같은 paired intervention을 반복해야 합니다.
+
+## 12. 다중 모델/seed 확장
 
 ```bash
 mkdir -p "$AF_BIAS_RESULTS_DIR/expanded/models1-5_seeds0-4" logs/expanded
@@ -327,12 +375,13 @@ python scripts/analyze_expanded.py
 `beta -> alpha -> alpha` 패턴을 보였습니다. R1과 R2는 모두 25/25
 alpha-like였습니다.
 
-## 12. 전체 검증
+## 13. 전체 검증
 
 ```bash
 python -m py_compile scripts/*.py
 python scripts/test_recycle_trace.py
 python scripts/test_msa_replay.py
+python scripts/test_state_factorial.py
 python scripts/final_verify.py
 ```
 
@@ -342,13 +391,17 @@ python scripts/final_verify.py
 ~/storage/Protein/final_verification.json
 ```
 
-## 13. 주요 결과 파일
+## 14. 주요 결과 파일
 
 ```text
 ~/storage/Protein/baseline_metrics.csv
 ~/storage/Protein/recycle_trace_metrics.csv
 ~/storage/Protein/msa_replay_metrics.csv
 ~/storage/Protein/contact_scores.csv
+~/storage/Protein/state_factorial_metrics.csv
+~/storage/Protein/state_factorial_effects.csv
+~/storage/Protein/state_factorial_summary.json
+~/storage/Protein/state_factorial_contact_scores.png
 ~/storage/Protein/expanded_metrics.csv
 ~/storage/Protein/expanded_summary.json
 ~/storage/Protein/recycle_delta_contact.png
@@ -357,7 +410,7 @@ python scripts/final_verify.py
 ~/storage/Protein/storage_manifest.json
 ```
 
-## 14. 주의사항
+## 15. 주의사항
 
 - Docker는 사용하지 않습니다.
 - 신규 대형 sequence database를 다운로드하지 않습니다.

@@ -7,6 +7,7 @@ import csv
 import hashlib
 import json
 from pathlib import Path
+
 from paths import PROJECT_ROOT as ROOT, RESULTS_ROOT, ensure_results_root
 
 
@@ -52,13 +53,31 @@ def main() -> None:
     trace = csv_rows(RESULTS_ROOT / "recycle_trace_metrics.csv")
     replay = csv_rows(RESULTS_ROOT / "msa_replay_metrics.csv")
     expanded = csv_rows(RESULTS_ROOT / "expanded_metrics.csv")
+    factorial = csv_rows(RESULTS_ROOT / "state_factorial_metrics.csv")
     assert [row["classification"] for row in baseline] == ["beta-like", "alpha-like", "alpha-like"]
     assert [row["classification"] for row in trace] == ["beta-like", "alpha-like", "alpha-like"]
     assert [row["classification"] for row in replay] == ["beta-like", "beta-like", "beta-like"]
     assert len(expanded) == 75
+    assert len(factorial) == 16
     expanded_summary = json.loads((RESULTS_ROOT / "expanded_summary.json").read_text())
     assert expanded_summary["trajectory_count"] == 25
     assert expanded_summary["exact_beta_alpha_alpha_trajectories"] == 22
+    factorial_by_key = {
+        (int(row["target_recycle"]), row["condition_code"]): row
+        for row in factorial
+    }
+    for recycle in (1, 2):
+        assert factorial_by_key[(recycle, "ZZZ")]["classification"] == "beta-like"
+        assert factorial_by_key[(recycle, "FFF")]["classification"] == "alpha-like"
+    assert factorial_by_key[(2, "ZFZ")]["classification"] == "alpha-like"
+    assert factorial_by_key[(2, "FZF")]["classification"] != "alpha-like"
+    feature_identity = json.loads(
+        (RESULTS_ROOT / "state_factorial/feature_identity.json").read_text()
+    )
+    assert all(
+        value["all_saved_msa_features_exact"] and value["sub_key_exact"]
+        for value in feature_identity.values()
+    )
 
     required_figures = [
         "baseline_structure_overlay.png",
@@ -70,6 +89,7 @@ def main() -> None:
         "alpha_specific_contact_overlay.png",
         "recycle_delta_contact.png",
         "expanded_state_heatmap.png",
+        "state_factorial_contact_scores.png",
     ]
     for name in required_figures:
         path = RESULTS_ROOT / name
@@ -89,6 +109,9 @@ def main() -> None:
             "exact_msa_zero_feedback_replay": [row["classification"] for row in replay],
             "expanded_exact_beta_alpha_alpha_trajectories": 22,
             "expanded_trajectory_count": 25,
+            "state_factorial_condition_count": len(factorial),
+            "R2_pair_only_classification": factorial_by_key[(2, "ZFZ")]["classification"],
+            "R2_pair_ablation_classification": factorial_by_key[(2, "FZF")]["classification"],
         },
         "required_figures_present": required_figures,
         "zenodo_archived_msa_used": False,
