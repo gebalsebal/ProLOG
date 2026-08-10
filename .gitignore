@@ -1,0 +1,131 @@
+# -----------------------------------------------------------------------------
+# OS / editor / local tooling
+# -----------------------------------------------------------------------------
+.DS_Store
+Thumbs.db
+*~
+*.swp
+*.swo
+.idea/
+.vscode/
+.omx/
+
+# -----------------------------------------------------------------------------
+# Python caches, environments, builds, and native compilation outputs
+# -----------------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+.eggs/
+.venv/
+venv/
+env/
+.conda/
+
+*.o
+*.so
+*.dylib
+*.dll
+*.a
+*.exe
+
+# Locally downloaded/built third-party dependencies.
+/ESMFold/.deps/
+/AF_bias/scripts/bin/
+/AF_bias/scripts/vendor/*
+!/AF_bias/scripts/vendor/TMalign.cpp
+
+# -----------------------------------------------------------------------------
+# Model weights and checkpoints
+# -----------------------------------------------------------------------------
+**/weights/
+**/weight/
+**/checkpoints/
+**/checkpoint/
+**/params/
+**/model_params/
+**/pretrained_models/
+
+*.ckpt
+*.pt
+*.pth
+*.pth.tar
+*.safetensors
+*.onnx
+*.h5
+*.hdf5
+*.npz
+pytorch_model*.bin
+model*.bin
+
+# -----------------------------------------------------------------------------
+# Databases, downloaded archives, and large local assets
+# -----------------------------------------------------------------------------
+**/databases/
+**/database/
+**/db/
+**/mmseqs_db/
+**/uniref*/
+**/bfd/
+**/mgnify/
+**/pdb70/
+**/pdb_mmcif/
+
+*.tar
+*.tar.gz
+*.tgz
+*.zip
+*.7z
+*.gz
+*.bz2
+*.xz
+*.pdf
+
+# -----------------------------------------------------------------------------
+# AF_bias experiment inputs/data/logs/results
+# Keep only scripts and hand-written design/config files in Git.
+# -----------------------------------------------------------------------------
+/AF_bias/data/
+/AF_bias/inputs/
+/AF_bias/logs/
+/AF_bias/results/
+
+# Generated machine/environment metadata, not portable source configuration.
+/AF_bias/configs/environment_inventory.json
+/AF_bias/configs/relocation.json
+
+# -----------------------------------------------------------------------------
+# Generic generated experiment artifacts outside AF_bias
+# -----------------------------------------------------------------------------
+**/wandb/
+**/tensorboard/
+**/runs/
+**/outputs/
+**/predictions/
+**/relaxed/
+**/unrelaxed/
+
+*.log
+*.pickle
+*.pkl
+*.npy
+
+# Structure/MSA artifacts are ignored only when generated outside committed
+# source test fixtures. AF_bias data/results are already covered above.
+*.a3m
+*.sto
+*.hhr
+*.m8
+
+# Local secrets
+.env
+.env.*
+!.env.example
