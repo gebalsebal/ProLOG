@@ -28,14 +28,16 @@ from analyze_baseline import (
     tmalign,
     write_ca_fragment,
 )
+from paths import RESULTS_ROOT, ensure_results_root
 
 
-OUTPUT = ROOT / "results/expanded/models1-5_seeds0-4"
+OUTPUT = RESULTS_ROOT / "expanded/models1-5_seeds0-4"
 LOG = ROOT / "logs/expanded/models1-5_seeds0-4.log"
 
 
 def main() -> None:
-    fragments = ROOT / "results/expanded/analysis_fragments"
+    ensure_results_root()
+    fragments = RESULTS_ROOT / "expanded/analysis_fragments"
     fragments.mkdir(parents=True, exist_ok=True)
     refs = {
         "2OUG": structure_residues(ROOT / "data/references/2OUG_C.cif", "C"),
@@ -71,7 +73,7 @@ def main() -> None:
             "average_ctd_plddt": float(np.mean([
                 predicted[index]["CA"].bfactor for index in range(115, 163)
             ])),
-            "pdb": str(pdb.relative_to(ROOT)),
+            "pdb": str(pdb.relative_to(RESULTS_ROOT)),
             "pdb_sha256": sha256(pdb),
         }
         predicted_backbone = coordinates(predicted, COMMON_CTD, BACKBONE)
@@ -102,7 +104,7 @@ def main() -> None:
         "ctd_tm_score_to_6C6S", "dssp_alpha_helix_fraction",
         "dssp_beta_sheet_fraction", "dssp_loop_fraction", "pdb", "pdb_sha256",
     ]
-    with (ROOT / "results/expanded_metrics.csv").open("w", newline="") as handle:
+    with (RESULTS_ROOT / "expanded_metrics.csv").open("w", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=columns)
         writer.writeheader()
         writer.writerows(rows)
@@ -133,7 +135,7 @@ def main() -> None:
         "trajectories": trajectories,
         "note": "Robustness expansion covers full-recycling snapshots only; exact-MSA replay was proven for the primary model_2 seed_003 trace.",
     }
-    (ROOT / "results/expanded_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    (RESULTS_ROOT / "expanded_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
 
     code = {"beta-like": 0, "intermediate/mixed": 1, "alpha-like": 2}
     colors = matplotlib.colors.ListedColormap(["#377eb8", "#bdbdbd", "#e41a1c"])
@@ -155,7 +157,7 @@ def main() -> None:
                 axis.text(seed, model_index, "BIA"[matrix[model_index, seed]], ha="center", va="center", color="white", weight="bold")
     figure.suptitle("RfaH CTD state across five pTM models and five seeds (B/I/A)")
     figure.tight_layout()
-    figure.savefig(ROOT / "results/expanded_state_heatmap.png", dpi=220)
+    figure.savefig(RESULTS_ROOT / "expanded_state_heatmap.png", dpi=220)
     plt.close(figure)
 
 

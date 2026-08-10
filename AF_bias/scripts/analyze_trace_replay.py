@@ -28,6 +28,7 @@ from analyze_baseline import (
     tmalign,
     write_ca_fragment,
 )
+from paths import RESULTS_ROOT, ensure_results_root
 
 
 def analyze_one(
@@ -48,9 +49,9 @@ def analyze_one(
         "model_type": "alphafold2_ptm",
         "model_name": "model_2",
         "seed": 3,
-        "unrelaxed_pdb": str(pdb.relative_to(ROOT)),
+        "unrelaxed_pdb": str(pdb.relative_to(RESULTS_ROOT)),
         "unrelaxed_pdb_sha256": sha256(pdb),
-        "raw_pickle": str(raw_pickle.relative_to(ROOT)),
+        "raw_pickle": str(raw_pickle.relative_to(RESULTS_ROOT)),
         "raw_pickle_sha256": sha256(raw_pickle),
         "mean_plddt": float(result["mean_plddt"]),
         "ptm": float(result["ptm"]),
@@ -110,7 +111,8 @@ def write_csv(path: Path, rows: list[dict[str, object]]) -> None:
 
 
 def main() -> None:
-    fragments = ROOT / "results/trace_replay_analysis_fragments"
+    ensure_results_root()
+    fragments = RESULTS_ROOT / "trace_replay_analysis_fragments"
     fragments.mkdir(parents=True, exist_ok=True)
     refs = {
         "2OUG": structure_residues(ROOT / "data/references/2OUG_C.cif", "C"),
@@ -119,11 +121,11 @@ def main() -> None:
     for name, residues in refs.items():
         write_ca_fragment(fragments / f"{name}_common_ctd.pdb", residues, COMMON_CTD)
 
-    full = ROOT / "results/recycle_trace/full_run"
+    full = RESULTS_ROOT / "recycle_trace/full_run"
     trace_rows: list[dict[str, object]] = []
     replay_rows: list[dict[str, object]] = []
     for recycle in range(3):
-        trace_dir = ROOT / f"results/recycle_trace/R{recycle}"
+        trace_dir = RESULTS_ROOT / f"recycle_trace/R{recycle}"
         trace_rows.append(analyze_one(
             f"R{recycle}",
             next(full.glob(f"*.r{recycle}.pdb")),
@@ -134,7 +136,7 @@ def main() -> None:
             "single_full_recycling_run",
         ))
 
-        replay_dir = ROOT / f"results/msa_replay/MSA_R{recycle}.0"
+        replay_dir = RESULTS_ROOT / f"msa_replay/MSA_R{recycle}.0"
         replay_rows.append(analyze_one(
             f"MSA_R{recycle}.0",
             next(replay_dir.glob("*.r0.pdb")),
@@ -145,8 +147,8 @@ def main() -> None:
             "saved_msa_independent_zero_feedback",
         ))
         applied = {
-            "input_a3m": f"results/recycle_trace/R{recycle}/selected_msa.a3m",
-            "input_a3m_sha256": sha256(ROOT / f"results/recycle_trace/R{recycle}/selected_msa.a3m"),
+            "input_a3m": str(RESULTS_ROOT / f"recycle_trace/R{recycle}/selected_msa.a3m"),
+            "input_a3m_sha256": sha256(RESULTS_ROOT / f"recycle_trace/R{recycle}/selected_msa.a3m"),
             "templates": False,
             "relaxation": False,
             "model_type": "alphafold2_ptm",
@@ -157,13 +159,13 @@ def main() -> None:
             "max_extra_seq": 1,
             "preserve_msa_order_runtime_patch": True,
             "new_msa_search": False,
-            "command_file": f"results/msa_replay/MSA_R{recycle}.0/command.txt",
+            "command_file": str(RESULTS_ROOT / f"msa_replay/MSA_R{recycle}.0/command.txt"),
             "log": f"logs/msa_replay/MSA_R{recycle}.0.log",
         }
         (replay_dir / "applied_config.json").write_text(json.dumps(applied, indent=2) + "\n")
 
-    write_csv(ROOT / "results/recycle_trace_metrics.csv", trace_rows)
-    write_csv(ROOT / "results/msa_replay_metrics.csv", replay_rows)
+    write_csv(RESULTS_ROOT / "recycle_trace_metrics.csv", trace_rows)
+    write_csv(RESULTS_ROOT / "msa_replay_metrics.csv", replay_rows)
 
     x = np.arange(3)
     figure, axes = plt.subplots(1, 2, figsize=(11, 4.5))
@@ -181,7 +183,7 @@ def main() -> None:
         axis.legend(fontsize=8, ncol=2)
     figure.suptitle("Full recycle trace vs exact-MSA zero-feedback replay")
     figure.tight_layout()
-    figure.savefig(ROOT / "results/trace_vs_msa_replay_similarity.png", dpi=200)
+    figure.savefig(RESULTS_ROOT / "trace_vs_msa_replay_similarity.png", dpi=200)
     plt.close(figure)
 
 

@@ -8,13 +8,13 @@ from pathlib import Path
 
 import numpy as np
 from alphafold.common import residue_constants
+from paths import PROJECT_ROOT as ROOT, RESULTS_ROOT
 
 HHBLITS_ID_TO_AA = "ACDEFGHIKLMNPQRSTVWYX-"
 MODEL_ID_TO_AA = "".join(residue_constants.restypes_with_x_and_gap)
 
 
-ROOT = Path(__file__).resolve().parents[1]
-TRACE = ROOT / "results/recycle_trace"
+TRACE = RESULTS_ROOT / "recycle_trace"
 QUERY = "".join(
     line.strip()
     for line in (ROOT / "inputs/ecoli_RfaH_full_length.fasta").read_text().splitlines()

@@ -1,5 +1,20 @@
 # RfaH recycle trace design
 
+## Result storage
+
+Generated results are stored outside the Git working tree. The default is
+`~/storge/Protein`, resolved by `scripts/paths.py`. Set `AF_BIAS_RESULTS_DIR`
+to override it for all analysis and verification scripts:
+
+```bash
+export AF_BIAS_RESULTS_DIR="$HOME/storge/Protein"
+```
+
+`trace_colabfold.py` delegates its final result-directory argument to the
+installed ColabFold CLI, so both explicit output arguments should use the same
+root, for example `--trace-output "$AF_BIAS_RESULTS_DIR/recycle_trace"` and
+`"$AF_BIAS_RESULTS_DIR/recycle_trace/full_run"`.
+
 ## Chosen approach
 
 Runtime monkey patching is used by `scripts/trace_colabfold.py`. The installed
