@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import importlib.metadata
 import json
@@ -22,7 +23,7 @@ from esmfold_experiment.contacts import long_range_precision_at_l
 from esmfold_experiment.perplexity import masked_pseudo_perplexity
 
 
-ESM2_SCHEMA_VERSION = "esm2-results-v1"
+ESM2_SCHEMA_VERSION = "esm2-results-v2"
 MODEL_NAMES = (
     "esm2_t30_150M_UR50D",
     "esm2_t33_650M_UR50D",
@@ -194,26 +195,38 @@ def configure_determinism(seed: int) -> None:
     torch.backends.cudnn.benchmark = False
 
 
-def _read_jsonl(path: Path) -> list[dict[str, Any]]:
-    if not path.exists():
-        return []
-    text = path.read_text(encoding="utf-8")
-    lines = text.splitlines()
-    last_nonempty = max((index for index, line in enumerate(lines) if line.strip()), default=-1)
-    records: list[dict[str, Any]] = []
-    for index, line in enumerate(lines):
-        if not line.strip():
-            continue
-        try:
-            value = json.loads(line)
-        except json.JSONDecodeError:
-            if index == last_nonempty and not text.endswith(("\n", "\r")):
-                break
-            raise
-        if not isinstance(value, dict):
-            raise ValueError("ESM-2 results JSONL records must be objects")
-        records.append(value)
-    return records
+def _fsync_directory(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _atomic_write_json(path: Path, record: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            temporary = Path(handle.name)
+            json.dump(record, handle, sort_keys=True, separators=(",", ":"))
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+        temporary = None
+        _fsync_directory(path.parent)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def _atomic_write_jsonl(path: Path, records: Iterable[Mapping[str, Any]]) -> None:
@@ -237,20 +250,132 @@ def _atomic_write_jsonl(path: Path, records: Iterable[Mapping[str, Any]]) -> Non
             os.fsync(handle.fileno())
         os.replace(temporary, path)
         temporary = None
+        _fsync_directory(path.parent)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
 
 
-def _upsert_result(path: Path, row: Mapping[str, Any]) -> None:
-    key = (row["protein_id"], row["model_name"])
-    records = [
-        existing
-        for existing in _read_jsonl(path)
-        if (existing.get("protein_id"), existing.get("model_name")) != key
-    ]
-    records.append(dict(row))
-    _atomic_write_jsonl(path, records)
+def _record_digest(protein_id: str, model_name: str) -> str:
+    key = {"model_name": model_name, "protein_id": protein_id}
+    return _canonical_digest(key)
+
+
+class Esm2RecordStore:
+    """Atomic authoritative records keyed by protein and exact model name."""
+
+    def __init__(self, output_path: Path):
+        self.output_path = Path(output_path)
+        self.records_directory = self.output_path.with_name(
+            f"{self.output_path.name}.records"
+        )
+        if self.records_directory.exists() and not self.records_directory.is_dir():
+            raise ValueError(
+                f"ESM-2 record store path is not a directory: {self.records_directory}"
+            )
+        if self.output_path.exists() and not self.records_directory.exists():
+            raise ValueError(
+                "legacy ESM-2 JSONL exists without its authoritative record store; "
+                "abort and quarantine or explicitly migrate the legacy export"
+            )
+        created = not self.records_directory.exists()
+        self.records_directory.mkdir(parents=True, exist_ok=True)
+        if created:
+            _fsync_directory(self.records_directory.parent)
+        self._export_lock_path = self.records_directory / ".export.lock"
+
+    @staticmethod
+    def _key_from_row(row: Mapping[str, Any]) -> tuple[str, str]:
+        if not isinstance(row, Mapping):
+            raise ValueError("corrupt ESM-2 record: JSON value must be an object")
+        protein_id = row.get("protein_id")
+        model_name = row.get("model_name")
+        if not isinstance(protein_id, str) or not protein_id:
+            raise ValueError("corrupt ESM-2 record: protein_id must be non-empty")
+        if model_name not in MODEL_NAMES:
+            raise ValueError("corrupt ESM-2 record: model_name is not an exact checkpoint name")
+        signature = row.get("resume_signature")
+        if not isinstance(signature, str) or not signature:
+            raise ValueError("corrupt ESM-2 record: resume_signature is missing")
+        if row.get("schema_version") != ESM2_SCHEMA_VERSION:
+            raise ValueError("corrupt ESM-2 record: schema_version mismatch")
+        if "model_report_alias" in row or "report_alias" in row:
+            raise ValueError("corrupt ESM-2 record: report aliases are not machine-readable")
+        return protein_id, model_name
+
+    def record_path(self, protein_id: str, model_name: str) -> Path:
+        if not isinstance(protein_id, str) or not protein_id:
+            raise ValueError("protein_id must be a non-empty string")
+        if model_name not in MODEL_NAMES:
+            raise ValueError("model_name must be an exact released checkpoint name")
+        return self.records_directory / f"{_record_digest(protein_id, model_name)}.json"
+
+    def _read_path(self, path: Path) -> dict[str, Any]:
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as error:
+            raise ValueError(f"corrupt ESM-2 record: {path}") from error
+        if not isinstance(value, dict):
+            raise ValueError(f"corrupt ESM-2 record: {path} is not a JSON object")
+        protein_id, model_name = self._key_from_row(value)
+        expected = self.record_path(protein_id, model_name)
+        if path != expected:
+            raise ValueError(
+                f"ESM-2 record filename/key mismatch: {path.name} != {expected.name}"
+            )
+        return value
+
+    def read(self, protein_id: str, model_name: str) -> Optional[dict[str, Any]]:
+        path = self.record_path(protein_id, model_name)
+        if not path.exists():
+            return None
+        row = self._read_path(path)
+        if (row["protein_id"], row["model_name"]) != (protein_id, model_name):
+            raise ValueError("ESM-2 record key/content mismatch")
+        return row
+
+    def read_all(self) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+        for path in sorted(self.records_directory.glob("*.json")):
+            row = self._read_path(path)
+            key = (row["protein_id"], row["model_name"])
+            if key in seen:
+                raise ValueError(f"duplicate ESM-2 record key: {key}")
+            seen.add(key)
+            rows.append(row)
+        rows.sort(key=lambda row: (row["protein_id"], row["model_name"]))
+        return rows
+
+    def write(self, row: Mapping[str, Any]) -> None:
+        protein_id, model_name = self._key_from_row(row)
+        path = self.record_path(protein_id, model_name)
+        pair_lock = path.with_suffix(".lock")
+        with self._export_lock_path.open("a+b") as export_lock:
+            fcntl.flock(export_lock.fileno(), fcntl.LOCK_SH)
+            try:
+                with pair_lock.open("a+b") as key_lock:
+                    fcntl.flock(key_lock.fileno(), fcntl.LOCK_EX)
+                    try:
+                        _atomic_write_json(path, row)
+                    finally:
+                        fcntl.flock(key_lock.fileno(), fcntl.LOCK_UN)
+            finally:
+                fcntl.flock(export_lock.fileno(), fcntl.LOCK_UN)
+
+
+def compact_esm2_records(output_path: Path) -> list[dict[str, Any]]:
+    """Atomically export all authoritative pair records in deterministic order."""
+
+    store = Esm2RecordStore(output_path)
+    with store._export_lock_path.open("a+b") as export_lock:
+        fcntl.flock(export_lock.fileno(), fcntl.LOCK_EX)
+        try:
+            rows = store.read_all()
+            _atomic_write_jsonl(store.output_path, rows)
+        finally:
+            fcntl.flock(export_lock.fileno(), fcntl.LOCK_UN)
+    return rows
 
 
 def _structure_index(structures: pd.DataFrame) -> dict[str, Mapping[str, Any]]:
@@ -280,6 +405,9 @@ def _base_row(
         "model_name": model_name,
         "fair_esm_version": provenance.fair_esm_version,
         "torch_version": provenance.torch_version,
+        "cuda_version": provenance.cuda_version,
+        "checkpoint_url": provenance.checkpoint_url,
+        "contact_head_url": provenance.contact_head_url,
         "sequence_sha256": hashlib.sha256(sequence.encode()).hexdigest(),
         "structure_truth_sha256": structure_digest,
         "checkpoint_sha256": provenance.checkpoint_sha256,
@@ -297,7 +425,6 @@ def _base_row(
     return {
         "protein_id": protein_id,
         "model_name": model_name,
-        "model_report_alias": "700M-class" if model_name == MODEL_NAMES[1] else "",
         "length": len(sequence),
         "token_count": token_count,
         "pseudo_perplexity": None,
@@ -387,6 +514,7 @@ def run_esm2_records(
     settings: Esm2RunSettings,
     provenance: Esm2Provenance,
     resume: bool,
+    compact: bool = True,
     clear_cuda_cache: Callable[[], None] = default_clear_cuda_cache,
     is_cuda_oom: Callable[[BaseException], bool] = default_is_cuda_oom,
 ) -> list[dict[str, Any]]:
@@ -400,10 +528,7 @@ def run_esm2_records(
         raise ValueError("proteins must contain one row per protein_id")
     structure_rows = _structure_index(structures)
     output_path = Path(output_path)
-    existing = {
-        (str(row.get("protein_id")), str(row.get("model_name"))): row
-        for row in _read_jsonl(output_path)
-    }
+    store = Esm2RecordStore(output_path)
     configure_determinism(settings.seed)
     loaded.model.eval()
     converter = loaded.alphabet.get_batch_converter()
@@ -436,7 +561,7 @@ def run_esm2_records(
             provenance=provenance,
             maximum_positions=maximum_positions,
         )
-        prior = existing.get((protein_id, model_name))
+        prior = store.read(protein_id, model_name)
         if resume and prior and prior.get("resume_signature") == row["resume_signature"]:
             completed.append(prior)
             continue
@@ -511,9 +636,10 @@ def run_esm2_records(
                         }
                     )
         row["runtime_seconds"] = time.perf_counter() - started
-        _upsert_result(output_path, row)
-        existing[(protein_id, model_name)] = row
+        store.write(row)
         completed.append(row)
+    if compact:
+        compact_esm2_records(output_path)
     return completed
 
 

@@ -9,9 +9,11 @@ import pytest
 from esmfold_experiment.config import load_config
 from esmfold_experiment.esm2 import (
     ESM2_SCHEMA_VERSION,
+    Esm2RecordStore,
     Esm2Provenance,
     Esm2RunSettings,
     LoadedEsm2,
+    compact_esm2_records,
     model_token_limit,
     resolve_model_name,
     run_esm2_records,
@@ -166,6 +168,7 @@ def test_contact_and_ppl_are_separate_passes_and_emit_complete_row(tmp_path: Pat
     row = rows[0]
     assert row["protein_id"] == "p1"
     assert row["model_name"] == "esm2_t30_150M_UR50D"
+    assert "model_report_alias" not in row
     assert row["length"] == 25
     assert row["pseudo_perplexity"] > 1.0
     assert row["total_nll"] > 0.0
@@ -223,8 +226,12 @@ def test_each_completed_protein_is_committed_before_later_failure(tmp_path: Path
             clear_cuda_cache=lambda: None,
             is_cuda_oom=lambda error: isinstance(error, FakeCudaOom),
         )
-    persisted = [json.loads(line) for line in (tmp_path / "esm2.jsonl").read_text().splitlines()]
-    assert [(row["protein_id"], row["status"]) for row in persisted] == [("p1", "ok")]
+    output = tmp_path / "esm2.jsonl"
+    assert not output.exists()
+    record_files = sorted((tmp_path / "esm2.jsonl.records").glob("*.json"))
+    assert len(record_files) == 1
+    persisted = json.loads(record_files[0].read_text(encoding="utf-8"))
+    assert (persisted["protein_id"], persisted["status"]) == ("p1", "ok")
 
 
 def test_resume_skips_matching_row_and_reruns_stale_digest(tmp_path: Path) -> None:
@@ -261,6 +268,9 @@ def test_resume_signature_binds_sequence_truth_model_thresholds_and_schema(tmp_p
         "model_name",
         "fair_esm_version",
         "torch_version",
+        "cuda_version",
+        "checkpoint_url",
+        "contact_head_url",
         "maximum_token_count",
     }
     assert expected_inputs <= set(row["resume_inputs"])
@@ -363,3 +373,182 @@ def test_resume_reruns_when_fair_esm_version_changes(tmp_path: Path) -> None:
         provenance=_provenance(fair_esm_version="2.0.1"),
     )
     assert model.contact_calls == contact_calls + 1
+
+
+@pytest.mark.parametrize(
+    ("field", "changed"),
+    [
+        ("fair_esm_version", "2.0.1"),
+        ("torch_version", "2.7.2+cu128"),
+        ("cuda_version", "12.9"),
+        ("checkpoint_url", "https://example.invalid/repacked-model.pt"),
+        ("checkpoint_sha256", "c" * 64),
+        ("contact_head_url", "https://example.invalid/repacked-head.pt"),
+        ("contact_head_sha256", "d" * 64),
+        ("code_version", "test-code-v2"),
+    ],
+)
+def test_resume_reruns_when_authoritative_software_provenance_changes(
+    tmp_path: Path, field: str, changed: str
+) -> None:
+    model = FakeModel()
+    _run(tmp_path, model)
+    contact_calls = model.contact_calls
+
+    _run(
+        tmp_path,
+        model,
+        resume=True,
+        provenance=_provenance(**{field: changed}),
+    )
+
+    assert model.contact_calls == contact_calls + 1
+
+
+def test_malformed_unterminated_legacy_results_are_rejected(tmp_path: Path) -> None:
+    (tmp_path / "esm2.jsonl").write_text(
+        '{"protein_id":"p1","model_name":"esm2_t30_150M_UR50D"',
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="legacy|malformed|corrupt"):
+        _run(tmp_path, FakeModel(), resume=True)
+
+
+def test_runtime_manifest_contains_no_machine_readable_report_alias() -> None:
+    manifest_path = Path(__file__).parents[1] / "configs" / "esm2-runtime.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert "report_alias" not in json.dumps(manifest, sort_keys=True)
+
+
+def _record_row(protein_id: str, model_name: str, marker: int) -> dict:
+    return {
+        "protein_id": protein_id,
+        "model_name": model_name,
+        "resume_signature": f"{marker:064x}",
+        "schema_version": ESM2_SCHEMA_VERSION,
+        "status": "ok",
+        "marker": marker,
+    }
+
+
+def test_pair_write_does_not_read_or_rewrite_prior_records(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = Esm2RecordStore(tmp_path / "results.jsonl")
+    first = _record_row("p1", "esm2_t30_150M_UR50D", 1)
+    second = _record_row("p2", "esm2_t30_150M_UR50D", 2)
+    store.write(first)
+    first_path = store.record_path(first["protein_id"], first["model_name"])
+    first_stat = first_path.stat()
+    original_read_text = Path.read_text
+
+    def reject_prior_read(path: Path, *args, **kwargs):
+        if path == first_path:
+            raise AssertionError("a new pair write reread the prior record")
+        return original_read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", reject_prior_read)
+    store.write(second)
+
+    unchanged = first_path.stat()
+    assert (unchanged.st_ino, unchanged.st_mtime_ns, unchanged.st_size) == (
+        first_stat.st_ino,
+        first_stat.st_mtime_ns,
+        first_stat.st_size,
+    )
+
+
+def test_deterministic_compaction_exports_one_current_row_per_pair(tmp_path: Path) -> None:
+    output = tmp_path / "results.jsonl"
+    store = Esm2RecordStore(output)
+    store.write(_record_row("p2", "esm2_t33_650M_UR50D", 2))
+    store.write(_record_row("p1", "esm2_t30_150M_UR50D", 1))
+    store.write(_record_row("p2", "esm2_t33_650M_UR50D", 3))
+
+    rows = compact_esm2_records(output)
+
+    assert [(row["protein_id"], row["model_name"], row["marker"]) for row in rows] == [
+        ("p1", "esm2_t30_150M_UR50D", 1),
+        ("p2", "esm2_t33_650M_UR50D", 3),
+    ]
+    exported = [json.loads(line) for line in output.read_text().splitlines()]
+    assert exported == rows
+    assert len(list(store.records_directory.glob("*.json"))) == 2
+
+
+def test_corrupt_pair_record_is_never_silently_discarded(tmp_path: Path) -> None:
+    output = tmp_path / "results.jsonl"
+    store = Esm2RecordStore(output)
+    row = _record_row("p1", "esm2_t30_150M_UR50D", 1)
+    store.write(row)
+    store.record_path(row["protein_id"], row["model_name"]).write_text(
+        '{"protein_id":"p1"', encoding="utf-8"
+    )
+
+    with pytest.raises(ValueError, match="corrupt"):
+        store.read(row["protein_id"], row["model_name"])
+    with pytest.raises(ValueError, match="corrupt"):
+        compact_esm2_records(output)
+
+
+def test_compaction_rejects_record_filename_key_mismatch(tmp_path: Path) -> None:
+    output = tmp_path / "results.jsonl"
+    store = Esm2RecordStore(output)
+    row = _record_row("p1", "esm2_t30_150M_UR50D", 1)
+    store.write(row)
+    expected = store.record_path(row["protein_id"], row["model_name"])
+    expected.rename(store.records_directory / ("0" * 64 + ".json"))
+
+    with pytest.raises(ValueError, match="key|filename"):
+        compact_esm2_records(output)
+
+
+def test_distinct_model_process_keys_never_overwrite_each_other(tmp_path: Path) -> None:
+    output = tmp_path / "results.jsonl"
+    store_a = Esm2RecordStore(output)
+    store_b = Esm2RecordStore(output)
+    row_a = _record_row("p1", "esm2_t30_150M_UR50D", 1)
+    row_b = _record_row("p1", "esm2_t33_650M_UR50D", 2)
+
+    store_a.write(row_a)
+    store_b.write(row_b)
+    rows = compact_esm2_records(output)
+
+    assert store_a.record_path("p1", row_a["model_name"]) != store_b.record_path(
+        "p1", row_b["model_name"]
+    )
+    assert [(row["model_name"], row["marker"]) for row in rows] == [
+        ("esm2_t30_150M_UR50D", 1),
+        ("esm2_t33_650M_UR50D", 2),
+    ]
+
+
+def test_resume_uses_pair_record_when_compacted_export_is_stale(tmp_path: Path) -> None:
+    model = FakeModel()
+    _run(tmp_path, model)
+    calls = model.contact_calls
+    (tmp_path / "esm2.jsonl").write_text('{"stale":true}\n', encoding="utf-8")
+
+    _run(tmp_path, model, resume=True)
+
+    assert model.contact_calls == calls
+    exported = [
+        json.loads(line)
+        for line in (tmp_path / "esm2.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert [(row["protein_id"], row["model_name"]) for row in exported] == [
+        ("p1", "esm2_t30_150M_UR50D")
+    ]
+
+
+def test_model_pass_can_checkpoint_without_compacting_until_stage_end(tmp_path: Path) -> None:
+    output = tmp_path / "esm2.jsonl"
+
+    rows = _run(tmp_path, FakeModel(), compact=False)
+
+    assert len(rows) == 1
+    assert not output.exists()
+    assert len(list((tmp_path / "esm2.jsonl.records").glob("*.json"))) == 1
+    compacted = compact_esm2_records(output)
+    assert compacted == rows

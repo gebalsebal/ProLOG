@@ -36,7 +36,6 @@
     },
     {
       "model_name": "esm2_t33_650M_UR50D",
-      "report_alias": "700M-class",
       "checkpoint_url": "https://dl.fbaipublicfiles.com/fair-esm/models/esm2_t33_650M_UR50D.pt",
       "checkpoint_sha256": "ea9d0522b335a8778dea6535a65301f10208dece28cd5865482b0b1fc446168c",
       "contact_head_url": "https://dl.fbaipublicfiles.com/fair-esm/regression/esm2_t33_650M_UR50D-contact-regression.pt",

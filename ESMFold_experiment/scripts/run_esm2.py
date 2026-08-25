@@ -11,6 +11,7 @@ import pandas as pd
 from esmfold_experiment.config import load_config
 from esmfold_experiment.esm2 import (
     Esm2RunSettings,
+    compact_esm2_records,
     configure_determinism,
     load_released_esm2,
     loaded_provenance,
@@ -94,6 +95,7 @@ def main(argv: Optional[list[str]] = None) -> None:
             settings=settings,
             provenance=provenance,
             resume=args.resume,
+            compact=False,
         )
         print(f"{model_name}: {len(rows)} current rows; output={output}")
         del loaded
@@ -102,6 +104,8 @@ def main(argv: Optional[list[str]] = None) -> None:
             import torch
 
             torch.cuda.empty_cache()
+
+    compact_esm2_records(output)
 
 
 if __name__ == "__main__":

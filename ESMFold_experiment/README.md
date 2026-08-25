@@ -85,5 +85,10 @@ ESMFold_experiment/.venv-esm2/bin/python scripts/run_esm2.py \
 ```
 
 Contact prediction and masked pseudo-perplexity are separate inference passes.
-Only a pseudo-perplexity CUDA OOM triggers position-batch halving; contact OOM
-is recorded separately and other runtime errors remain visible.
+Each authoritative `(protein_id, model_name)` checkpoint is an atomic file under
+`<output>.records`; the requested JSONL output is a deterministic, locked atomic
+compaction created once after all requested model passes finish. Interrupted runs
+resume from pair records even when that export is absent or stale. A legacy JSONL
+without its record store is rejected for explicit quarantine or migration. Only a
+pseudo-perplexity CUDA OOM triggers position-batch halving; contact OOM is
+recorded separately and other runtime errors remain visible.
