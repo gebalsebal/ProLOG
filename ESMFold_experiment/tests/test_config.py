@@ -124,6 +124,7 @@ def test_primary_config_uses_fractional_scientific_defaults() -> None:
 
     config = load_config(config_path)
 
+    assert config.paths.data_root == Path("/home/nas/ESMFold_experiment/data")
     assert config.thresholds.identity == 0.30
     assert config.thresholds.query_coverage == 0.80
     assert config.thresholds.e_value == 1.0

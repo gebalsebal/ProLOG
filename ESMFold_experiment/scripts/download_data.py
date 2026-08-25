@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""Download verified experiment inputs and record JSONL provenance."""
+
+import argparse
+import json
+import os
+from dataclasses import asdict, replace
+from pathlib import Path
+from typing import Any, Iterable, Mapping, Optional
+
+from esmfold_experiment.config import load_config
+from esmfold_experiment.download import (
+    download_atomic,
+    stream_extract_members_atomic,
+)
+from esmfold_experiment.sources import (
+    TRROSETTA_SOURCES,
+    UNIREF_2021_04_SOURCE,
+    Source,
+)
+
+
+def _json_record(record: Any) -> Mapping[str, Any]:
+    payload = asdict(record)
+    for key, value in payload.items():
+        if isinstance(value, Path):
+            payload[key] = str(value)
+    return payload
+
+
+def _append_manifest(
+    path: Path,
+    records: Iterable[object],
+    extra: Optional[Mapping[str, Any]] = None,
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        for record in records:
+            payload = dict(_json_record(record))
+            payload.update(extra or {})
+            handle.write(json.dumps(payload, sort_keys=True) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _uniref_output_name(label: str, member_basename: str) -> str:
+    suffix = ".fasta.gz" if member_basename.endswith(".gz") else ".fasta"
+    return f"{label}{suffix}"
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", required=True, type=Path)
+    parser.add_argument("--dataset", required=True, choices=("trrosetta", "uniref"))
+    parser.add_argument("--source-url")
+    parser.add_argument("--expected-bytes", type=int)
+    parser.add_argument("--checksum-algorithm")
+    parser.add_argument("--checksum")
+    parser.add_argument("--uniref50-member-basename")
+    parser.add_argument("--uniref90-member-basename")
+    return parser
+
+
+def main() -> None:
+    args = _parser().parse_args()
+    config = load_config(args.config)
+    manifest = config.paths.manifests_root / "downloads.jsonl"
+    if args.dataset == "trrosetta":
+        if args.source_url:
+            raise ValueError("--source-url is supported only for UniRef fixture runs")
+        records = []
+        for source in TRROSETTA_SOURCES:
+            records.append(
+                download_atomic(
+                    source,
+                    config.paths.data_root / "raw" / "trrosetta" / source.name,
+                    config.runtime.minimum_free_gib,
+                )
+            )
+        _append_manifest(manifest, records, {"dataset": "trrosetta"})
+        return
+
+    member50 = args.uniref50_member_basename
+    member90 = args.uniref90_member_basename
+    if not member50 or not member90:
+        raise ValueError(
+            "UniRef extraction requires exact --uniref50-member-basename and "
+            "--uniref90-member-basename values discovered from authoritative metadata"
+        )
+    if args.source_url:
+        source = Source(
+            name="uniref",
+            url=args.source_url,
+            expected_bytes=args.expected_bytes,
+            checksum_algorithm=args.checksum_algorithm,
+            checksum=args.checksum,
+        )
+    else:
+        source = replace(
+            UNIREF_2021_04_SOURCE,
+            expected_bytes=(
+                args.expected_bytes
+                if args.expected_bytes is not None
+                else UNIREF_2021_04_SOURCE.expected_bytes
+            ),
+            checksum_algorithm=(
+                args.checksum_algorithm or UNIREF_2021_04_SOURCE.checksum_algorithm
+            ),
+            checksum=args.checksum or UNIREF_2021_04_SOURCE.checksum,
+        )
+    root = config.paths.data_root / "raw" / "uniref"
+    download_record, extraction_records = stream_extract_members_atomic(
+        source,
+        {
+            member50: root / _uniref_output_name("uniref50", member50),
+            member90: root / _uniref_output_name("uniref90", member90),
+        },
+        config.runtime.minimum_free_gib,
+    )
+    _append_manifest(manifest, [download_record], {"dataset": "uniref"})
+    _append_manifest(manifest, extraction_records, {"dataset": "uniref"})
+
+
+if __name__ == "__main__":
+    main()

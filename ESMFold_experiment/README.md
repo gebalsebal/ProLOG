@@ -18,6 +18,35 @@ python -m pip install -e '.[test]'
 python -m pytest
 ```
 
-Large downloads and generated results below `data/raw`, `data/work`, and
-`results` are intentionally excluded from version control. Configuration,
-source code, tests, and compact provenance manifests remain trackable.
+The primary configuration places large downloads and derived work under
+`/home/nas/ESMFold_experiment/data`. Raw inputs live below `data/raw`; later
+MMseqs databases and temporary files should live below `data/work`, keeping both
+on the NAS mount. The repository retains source, small manifests, reports, and
+compact final tables and plots. Runtime data below a repository-local `data/raw`
+or `data/work` remains ignored for fixture and override configurations.
+
+## Dataset downloads
+
+The trRosetta inputs use resumable `.partial` files, authoritative byte counts,
+and atomic final renames:
+
+```bash
+python scripts/download_data.py --config configs/experiment1.yaml --dataset trrosetta
+```
+
+UniRef 2021_04 is never materialized as a 169 GB archive. The command streams
+the complete source once, validates its official byte count and MD5, and writes
+only the selected UniRef50 and UniRef90 member payloads atomically. Supply exact
+member basenames discovered from authoritative archive metadata; broad patterns
+and guessed permanent names are deliberately rejected:
+
+```bash
+python scripts/download_data.py \
+  --config configs/experiment1.yaml \
+  --dataset uniref \
+  --uniref50-member-basename <exact-UniRef50-FASTA-basename> \
+  --uniref90-member-basename <exact-UniRef90-FASTA-basename>
+```
+
+Both modes append URL, expected and observed bytes, timestamp, checksum, final
+path, and resolved archive member names to `manifests/downloads.jsonl`.

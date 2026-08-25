@@ -1,0 +1,348 @@
+"""Resumable downloads and transactional selective archive extraction."""
+
+import contextlib
+import hashlib
+import os
+import shutil
+import tarfile
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path, PurePosixPath
+from typing import BinaryIO, Dict, Iterator, List, Mapping, Optional, Tuple
+
+from esmfold_experiment.config import MINIMUM_FREE_GIB
+from esmfold_experiment.sources import Source
+
+
+@dataclass(frozen=True)
+class DownloadRecord:
+    url: str
+    expected_bytes: Optional[int]
+    observed_bytes: int
+    timestamp: str
+    checksum_algorithm: str
+    checksum: str
+    final_path: Optional[Path]
+    resumed_from_bytes: int = 0
+
+
+@dataclass(frozen=True)
+class ExtractionRecord:
+    member_name: str
+    observed_bytes: int
+    timestamp: str
+    checksum_algorithm: str
+    checksum: str
+    final_path: Path
+
+
+def _timestamp() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _space_probe(path: Path) -> Path:
+    probe = path.expanduser().resolve()
+    while not probe.exists():
+        probe = probe.parent
+    return probe
+
+
+def _require_space_for(path: Path, payload_bytes: int, minimum_free_gib: float) -> None:
+    if minimum_free_gib < MINIMUM_FREE_GIB:
+        raise ValueError(
+            f"minimum_free_gib must be at least {MINIMUM_FREE_GIB:g} GiB"
+        )
+    reserve_bytes = int(minimum_free_gib * (1024**3))
+    free_bytes = shutil.disk_usage(_space_probe(path)).free
+    if free_bytes - payload_bytes < reserve_bytes:
+        raise OSError(
+            f"Insufficient free space to preserve {minimum_free_gib:.2f} GiB reserve "
+            f"while writing {payload_bytes} bytes"
+        )
+
+
+@contextlib.contextmanager
+def _open_source(url: str, offset: int = 0) -> Iterator[Tuple[BinaryIO, int]]:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme == "file":
+        path = Path(urllib.request.url2pathname(parsed.path))
+        with path.open("rb") as handle:
+            handle.seek(offset)
+            yield handle, offset
+        return
+
+    request = urllib.request.Request(url)
+    if offset:
+        request.add_header("Range", f"bytes={offset}-")
+    response = urllib.request.urlopen(request)
+    try:
+        status = getattr(response, "status", None)
+        accepted_offset = offset if offset and status == 206 else 0
+        yield response, accepted_offset
+    finally:
+        response.close()
+
+
+def _hash_file(path: Path, algorithm: str) -> str:
+    digest = hashlib.new(algorithm)
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _validate_download(source: Source, path: Path) -> Tuple[int, str, str]:
+    observed_bytes = path.stat().st_size
+    if source.expected_bytes is not None and observed_bytes != source.expected_bytes:
+        raise ValueError(
+            f"Expected {source.expected_bytes} bytes from {source.url}, "
+            f"observed {observed_bytes}"
+        )
+    algorithm = source.checksum_algorithm or "sha256"
+    checksum = _hash_file(path, algorithm)
+    if source.checksum is not None and checksum.lower() != source.checksum.lower():
+        raise ValueError(
+            f"Expected {algorithm} checksum {source.checksum}, observed {checksum}"
+        )
+    return observed_bytes, algorithm, checksum
+
+
+def download_atomic(
+    source: Source, destination: Path, minimum_free_gib: float
+) -> DownloadRecord:
+    """Download *source* through a resumable sibling `.partial` file."""
+
+    destination = Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists():
+        try:
+            observed, algorithm, checksum = _validate_download(source, destination)
+        except ValueError:
+            pass
+        else:
+            return DownloadRecord(
+                source.url,
+                source.expected_bytes,
+                observed,
+                _timestamp(),
+                algorithm,
+                checksum,
+                destination.resolve(),
+            )
+
+    partial = destination.with_name(f"{destination.name}.partial")
+    if (
+        partial.exists()
+        and source.expected_bytes is not None
+        and partial.stat().st_size > source.expected_bytes
+    ):
+        partial.unlink()
+    initial_offset = partial.stat().st_size if partial.exists() else 0
+    remaining = (
+        max(source.expected_bytes - initial_offset, 0)
+        if source.expected_bytes is not None
+        else 0
+    )
+    _require_space_for(destination, remaining, minimum_free_gib)
+
+    try:
+        with _open_source(source.url, initial_offset) as (response, accepted_offset):
+            if accepted_offset != initial_offset:
+                initial_offset = 0
+            mode = "ab" if accepted_offset else "wb"
+            with partial.open(mode) as handle:
+                for chunk in iter(lambda: response.read(1024 * 1024), b""):
+                    handle.write(chunk)
+                handle.flush()
+                os.fsync(handle.fileno())
+        observed, algorithm, checksum = _validate_download(source, partial)
+    except ValueError:
+        partial.unlink(missing_ok=True)
+        raise
+
+    os.replace(partial, destination)
+    return DownloadRecord(
+        source.url,
+        source.expected_bytes,
+        observed,
+        _timestamp(),
+        algorithm,
+        checksum,
+        destination.resolve(),
+        initial_offset,
+    )
+
+
+def _safe_member_name(name: str) -> bool:
+    path = PurePosixPath(name)
+    return not path.is_absolute() and ".." not in path.parts
+
+
+def _validate_member_mapping(members: Mapping[str, Path]) -> Dict[str, Path]:
+    validated: Dict[str, Path] = {}
+    destinations = set()
+    for basename, destination in members.items():
+        if not basename or PurePosixPath(basename).name != basename:
+            raise ValueError(f"Allowed member {basename!r} must be an exact basename")
+        resolved_destination = Path(destination)
+        destination_key = resolved_destination.resolve()
+        if destination_key in destinations:
+            raise ValueError("Each selected member must have a distinct destination")
+        destinations.add(destination_key)
+        validated[basename] = resolved_destination
+    if not validated:
+        raise ValueError("At least one archive member must be selected")
+    return validated
+
+
+def _scan_members(
+    archive: tarfile.TarFile,
+    members: Mapping[str, Path],
+    minimum_free_gib: Optional[float] = None,
+) -> Tuple[List[ExtractionRecord], List[Tuple[Path, Path]]]:
+    selected = _validate_member_mapping(members)
+    found = set()
+    records: List[ExtractionRecord] = []
+    pending: List[Tuple[Path, Path]] = []
+    try:
+        for member in archive:
+            if not _safe_member_name(member.name):
+                raise ValueError(f"Unsafe archive member: {member.name}")
+            basename = PurePosixPath(member.name).name
+            if basename not in selected:
+                continue
+            if basename in found:
+                raise ValueError(f"Duplicate archive member basename: {basename}")
+            if not member.isfile():
+                raise ValueError(f"Selected archive member is not a regular file: {member.name}")
+            destination = selected[basename]
+            if minimum_free_gib is not None:
+                _require_space_for(destination, member.size, minimum_free_gib)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            partial = destination.with_name(f"{destination.name}.partial")
+            partial.unlink(missing_ok=True)
+            extracted = archive.extractfile(member)
+            if extracted is None:
+                raise ValueError(f"Could not read selected archive member: {member.name}")
+            digest = hashlib.sha256()
+            observed = 0
+            with extracted, partial.open("wb") as output:
+                for chunk in iter(lambda: extracted.read(1024 * 1024), b""):
+                    output.write(chunk)
+                    digest.update(chunk)
+                    observed += len(chunk)
+                output.flush()
+                os.fsync(output.fileno())
+            if observed != member.size:
+                raise ValueError(
+                    f"Expected {member.size} bytes for {member.name}, observed {observed}"
+                )
+            found.add(basename)
+            pending.append((partial, destination))
+            records.append(
+                ExtractionRecord(
+                    member.name,
+                    observed,
+                    _timestamp(),
+                    "sha256",
+                    digest.hexdigest(),
+                    destination.resolve(),
+                )
+            )
+        missing = set(selected) - found
+        if missing:
+            raise ValueError(f"Missing archive member basename(s): {', '.join(sorted(missing))}")
+        return records, pending
+    except BaseException:
+        for partial, _ in pending:
+            partial.unlink(missing_ok=True)
+        for destination in selected.values():
+            destination.with_name(f"{destination.name}.partial").unlink(missing_ok=True)
+        raise
+
+
+def _commit_extractions(pending: List[Tuple[Path, Path]]) -> None:
+    try:
+        for partial, destination in pending:
+            os.replace(partial, destination)
+    except BaseException:
+        for partial, _ in pending:
+            partial.unlink(missing_ok=True)
+        raise
+
+
+def extract_members_atomic(
+    archive: Path, members: Mapping[str, Path]
+) -> List[ExtractionRecord]:
+    """Copy selected regular-file payloads by exact basename from an archive."""
+
+    with tarfile.open(archive, mode="r:*") as handle:
+        records, pending = _scan_members(handle, members)
+    _commit_extractions(pending)
+    return records
+
+
+class _HashingReader:
+    def __init__(self, raw: BinaryIO, algorithm: str) -> None:
+        self.raw = raw
+        self.digest = hashlib.new(algorithm)
+        self.observed_bytes = 0
+
+    def read(self, size: int = -1) -> bytes:
+        chunk = self.raw.read(size)
+        self.digest.update(chunk)
+        self.observed_bytes += len(chunk)
+        return chunk
+
+
+def stream_extract_members_atomic(
+    source: Source,
+    members: Mapping[str, Path],
+    minimum_free_gib: float,
+) -> Tuple[DownloadRecord, List[ExtractionRecord]]:
+    """Hash an entire remote tar stream while retaining only selected payloads."""
+
+    _require_space_for(next(iter(members.values())), 0, minimum_free_gib)
+    algorithm = source.checksum_algorithm or "sha256"
+    pending: List[Tuple[Path, Path]] = []
+    with _open_source(source.url) as (response, _):
+        reader = _HashingReader(response, algorithm)
+        try:
+            with tarfile.open(fileobj=reader, mode="r|*") as archive:
+                records, pending = _scan_members(
+                    archive, members, minimum_free_gib=minimum_free_gib
+                )
+            for _ in iter(lambda: reader.read(1024 * 1024), b""):
+                pass
+            checksum = reader.digest.hexdigest()
+            if (
+                source.expected_bytes is not None
+                and reader.observed_bytes != source.expected_bytes
+            ):
+                raise ValueError(
+                    f"Expected {source.expected_bytes} bytes from {source.url}, "
+                    f"observed {reader.observed_bytes}"
+                )
+            if source.checksum is not None and checksum.lower() != source.checksum.lower():
+                raise ValueError(
+                    f"Expected {algorithm} checksum {source.checksum}, observed {checksum}"
+                )
+        except BaseException:
+            for partial, _ in pending:
+                partial.unlink(missing_ok=True)
+            raise
+    _commit_extractions(pending)
+    return (
+        DownloadRecord(
+            source.url,
+            source.expected_bytes,
+            reader.observed_bytes,
+            _timestamp(),
+            algorithm,
+            checksum,
+            None,
+        ),
+        records,
+    )

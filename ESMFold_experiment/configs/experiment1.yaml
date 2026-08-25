@@ -1,5 +1,5 @@
 paths:
-  data_root: ../data
+  data_root: /home/nas/ESMFold_experiment/data
   results_root: ../results
   manifests_root: ../manifests
 
