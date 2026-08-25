@@ -1,0 +1,7 @@
+>dup
+ACDE
+>dup duplicate record
+ACDF
+>empty
+>bad*id
+AAAA

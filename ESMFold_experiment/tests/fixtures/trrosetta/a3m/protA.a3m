@@ -1,0 +1,12 @@
+>query
+ACDE
+>duplicate
+ACDE
+>lowercase insertion
+AClmDE
+>gap
+A-DE
+>different
+WC-E
+>malformed short row
+ACD

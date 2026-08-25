@@ -1,0 +1,6 @@
+>protA fixture with one missing structure residue
+ACDE
+>protB
+GHIK
+>protC malformed MSA fixture
+LMNP
