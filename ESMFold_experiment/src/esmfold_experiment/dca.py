@@ -5,13 +5,13 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
-import marshal
 import math
 import os
 import platform
 import subprocess
 import sys
 import tempfile
+import types
 from dataclasses import asdict, dataclass, field, replace
 from importlib.metadata import distributions, version as distribution_version
 from itertools import combinations
@@ -25,7 +25,7 @@ from esmfold_experiment.msa import normalize_a3m_to_query
 
 
 DCA_SCHEMA_VERSION = 1
-ATTESTATION_SCHEMA_VERSION = 2
+ATTESTATION_SCHEMA_VERSION = 3
 PYDCA_UPSTREAM_COMMIT = "2ce39539c99d359c21b35cc4a40803abf4573747"
 PYDCA_SOURCE_REPOSITORY = "https://github.com/KIT-MBS/pydca.git"
 PYDCA_PACKAGE_SHA256 = "08001cc00c64de8c24244cfbdf0113b2b756d0945b9354f104fb3ad6c4793e28"
@@ -482,32 +482,130 @@ def _verify_mean_field_dca_class(
     return candidate_class
 
 
+def _canonical_code_constant(value: Any) -> dict[str, Any]:
+    """Encode immutable code constants without runtime-specific representations."""
+
+    if value is None:
+        return {"type": "none"}
+    if value is Ellipsis:
+        return {"type": "ellipsis"}
+    if value is NotImplemented:
+        return {"type": "not_implemented"}
+    if isinstance(value, bool):
+        return {"type": "bool", "value": value}
+    if isinstance(value, int):
+        return {"type": "int", "value": str(value)}
+    if isinstance(value, float):
+        return {"type": "float", "value": value.hex()}
+    if isinstance(value, complex):
+        return {
+            "type": "complex",
+            "real": value.real.hex(),
+            "imag": value.imag.hex(),
+        }
+    if isinstance(value, str):
+        return {"type": "str", "value": value}
+    if isinstance(value, bytes):
+        return {"type": "bytes", "value": value.hex()}
+    if isinstance(value, tuple):
+        return {
+            "type": "tuple",
+            "items": [_canonical_code_constant(item) for item in value],
+        }
+    if isinstance(value, frozenset):
+        items = [_canonical_code_constant(item) for item in value]
+        items.sort(
+            key=lambda item: json.dumps(item, sort_keys=True, separators=(",", ":"))
+        )
+        return {"type": "frozenset", "items": items}
+    if isinstance(value, types.CodeType):
+        return {"type": "code", "value": _canonical_code_object(value)}
+    raise ValueError(
+        f"unsupported immutable code constant type: {type(value).__module__}."
+        f"{type(value).__qualname__}"
+    )
+
+
+def _canonical_code_object(code: types.CodeType) -> dict[str, Any]:
+    """Return stable executable semantics, excluding path and line-table metadata."""
+
+    return {
+        "argcount": code.co_argcount,
+        "posonlyargcount": getattr(code, "co_posonlyargcount", 0),
+        "kwonlyargcount": code.co_kwonlyargcount,
+        "nlocals": code.co_nlocals,
+        "stacksize": code.co_stacksize,
+        "flags": code.co_flags,
+        "name": code.co_name,
+        "bytecode": code.co_code.hex(),
+        "constants": [_canonical_code_constant(value) for value in code.co_consts],
+        "names": list(code.co_names),
+        "varnames": list(code.co_varnames),
+        "freevars": list(code.co_freevars),
+        "cellvars": list(code.co_cellvars),
+    }
+
+
+def _canonical_function_member(
+    member_name: str, role: str, function: Callable[..., Any]
+) -> dict[str, Any]:
+    kwdefaults = function.__kwdefaults__
+    canonical_kwdefaults = (
+        {
+            key: _canonical_code_constant(value)
+            for key, value in sorted(kwdefaults.items())
+        }
+        if kwdefaults is not None
+        else None
+    )
+    return {
+        "member_name": member_name,
+        "role": role,
+        "function_name": function.__name__,
+        "code": _canonical_code_object(function.__code__),
+        "defaults": (
+            _canonical_code_constant(function.__defaults__)
+            if function.__defaults__ is not None
+            else None
+        ),
+        "kwdefaults": canonical_kwdefaults,
+    }
+
+
 def mean_field_dca_class_fingerprint(candidate_class: type) -> str:
-    """Hash class source and bound Python bytecode for monkeypatch detection."""
+    """Hash stable class source and canonical Python executable semantics."""
 
     try:
-        source = inspect.getsource(candidate_class).encode("utf-8")
+        source = inspect.getsource(candidate_class)
     except (OSError, TypeError) as error:
         raise ValueError("MeanFieldDCA runtime code fingerprint cannot be derived") from error
-    digest = hashlib.sha256(source)
+    members = []
     for name, value in sorted(candidate_class.__dict__.items()):
-        functions = []
         if inspect.isfunction(value):
-            functions.append(value)
-        elif isinstance(value, (staticmethod, classmethod)):
-            functions.append(value.__func__)
-        elif isinstance(value, property):
-            functions.extend(
-                function
-                for function in (value.fget, value.fset, value.fdel)
-                if function is not None
+            members.append(_canonical_function_member(name, "function", value))
+        elif isinstance(value, staticmethod):
+            members.append(
+                _canonical_function_member(name, "staticmethod", value.__func__)
             )
-        for function in functions:
-            digest.update(name.encode("utf-8"))
-            digest.update(b"\0")
-            digest.update(marshal.dumps(function.__code__))
-            digest.update(b"\0")
-    return digest.hexdigest()
+        elif isinstance(value, classmethod):
+            members.append(
+                _canonical_function_member(name, "classmethod", value.__func__)
+            )
+        elif isinstance(value, property):
+            for role, function in (
+                ("property.get", value.fget),
+                ("property.set", value.fset),
+                ("property.delete", value.fdel),
+            ):
+                if function is not None:
+                    members.append(_canonical_function_member(name, role, function))
+    payload = {
+        "class_module": candidate_class.__module__,
+        "class_name": candidate_class.__name__,
+        "source_sha256": hashlib.sha256(source.encode("utf-8")).hexdigest(),
+        "members": members,
+    }
+    return _canonical_digest(payload)
 
 
 def _load_verified_mean_field_dca(runtime: VerifiedPydcaRuntime) -> type:

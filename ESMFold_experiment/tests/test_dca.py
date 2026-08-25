@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import sys
 import types
@@ -39,8 +40,32 @@ def _scores(length: int = 26) -> np.ndarray:
 
 def _msa(depth: int = 40, length: int = 26) -> np.ndarray:
     alphabet = np.asarray(list("ACDEFGHIKLMNPQRSTVWY"), dtype="U1")
-    rows = [alphabet[(np.arange(length) + row) % len(alphabet)] for row in range(depth)]
+    rows = [
+        alphabet[
+            (
+                np.arange(length) * (row % (len(alphabet) - 1) + 1)
+                + row // (len(alphabet) - 1)
+            )
+            % len(alphabet)
+        ]
+        for row in range(depth)
+    ]
     return np.asarray(rows, dtype="U1")
+
+
+REAL_DCA_ATTESTATION = (
+    Path(__file__).parents[1] / ".venv-dca" / "dca-runtime-attestation.json"
+)
+HAS_REAL_PYDCA = (
+    REAL_DCA_ATTESTATION.exists() and importlib.util.find_spec("pydca") is not None
+)
+
+
+def _write_msa(path: Path, msa: np.ndarray) -> None:
+    path.write_text(
+        "".join(f">s{i}\n{''.join(row)}\n" for i, row in enumerate(msa)),
+        encoding="utf-8",
+    )
 
 
 def test_apc_correct_uses_row_and_column_marginals_without_mutating_input() -> None:
@@ -175,6 +200,81 @@ def test_pydca_pair_list_parser_rejects_missing_duplicate_or_invalid_pairs() -> 
         pydca_pairs_to_matrix([((0, 1), 1.0), ((0, 1), 2.0)], length=2)
     with pytest.raises(ValueError, match="non-finite"):
         pydca_pairs_to_matrix([((0, 1), np.nan)], length=2)
+
+
+def test_canonical_code_digest_ignores_file_and_line_metadata() -> None:
+    def example(value: int = 3) -> int:
+        return value + 2
+
+    relocated = example.__code__.replace(
+        co_filename="/unrelated/runtime/path.py", co_firstlineno=9999
+    )
+
+    assert dca_module._canonical_code_object(example.__code__) == (
+        dca_module._canonical_code_object(relocated)
+    )
+
+
+def test_canonical_code_digest_fails_closed_on_unsupported_constant() -> None:
+    def example() -> None:
+        return None
+
+    unsupported = example.__code__.replace(co_consts=(None, object()))
+
+    with pytest.raises(ValueError, match="unsupported immutable code constant"):
+        dca_module._canonical_code_object(unsupported)
+
+
+@pytest.mark.skipif(not HAS_REAL_PYDCA, reason="requires the attested .venv-dca runtime")
+def test_real_pydca_class_fingerprint_is_stable_after_repeated_scores(
+    tmp_path: Path,
+) -> None:
+    from pydca.meanfield_dca.meanfield_dca import MeanFieldDCA
+
+    adapter = PydcaMfDcaAdapter(
+        work_root=tmp_path / "work", attestation_path=REAL_DCA_ATTESTATION
+    )
+    msa = _msa(depth=40, length=26)
+
+    before = dca_module.mean_field_dca_class_fingerprint(MeanFieldDCA)
+    first = adapter.score(msa, run_name="fingerprint-first")
+    after_first = dca_module.mean_field_dca_class_fingerprint(MeanFieldDCA)
+    second = adapter.score(msa, run_name="fingerprint-second")
+    after_second = dca_module.mean_field_dca_class_fingerprint(MeanFieldDCA)
+
+    assert before == after_first == after_second
+    np.testing.assert_allclose(first, first.T)
+    np.testing.assert_allclose(second, second.T)
+
+
+@pytest.mark.skipif(not HAS_REAL_PYDCA, reason="requires the attested .venv-dca runtime")
+def test_real_run_dca_record_recomputes_two_bootstraps_with_finite_stability(
+    tmp_path: Path,
+) -> None:
+    msa = _msa(depth=40, length=26)
+    assert len({"".join(row) for row in msa}) == 40
+    msa_path = tmp_path / "real.a3m"
+    _write_msa(msa_path, msa)
+    adapter = PydcaMfDcaAdapter(
+        work_root=tmp_path / "work", attestation_path=REAL_DCA_ATTESTATION
+    )
+
+    row = run_dca_record(
+        protein_id="real-eligible",
+        normalized_msa_path=msa_path,
+        neff=40.0,
+        structure_truth_path=None,
+        output_path=tmp_path / "dca.jsonl",
+        adapter=adapter,
+        settings=DcaRunSettings(bootstrap_replicates=2, seed=711),
+        code_version="real-runtime-regression-v1",
+        resume=False,
+    )
+
+    signal = row["evolutionary_signal"]
+    assert signal["status"] == "ok"
+    assert signal["bootstrap_top_l_jaccard"] is not None
+    assert np.isfinite(signal["bootstrap_top_l_jaccard"])
 
 
 @pytest.mark.parametrize("protein_id", ["../../escaped", "/tmp/task7-absolute-escape"])

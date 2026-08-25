@@ -1,6 +1,6 @@
 {
   "attestation": ".venv-dca/dca-runtime-attestation.json",
-  "attestation_schema_version": 2,
+  "attestation_schema_version": 3,
   "backend": "pydca.meanfield_dca.meanfield_dca.MeanFieldDCA",
   "backend_version": "2ce39539c99d359c21b35cc4a40803abf4573747",
   "biopython_version": "1.81",
