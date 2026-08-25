@@ -10,12 +10,10 @@ from typing import Optional
 import pandas as pd
 
 from esmfold_experiment.dca import (
-    DcaBackendProvenance,
     DcaRunSettings,
     PydcaMfDcaAdapter,
     compact_dca_records,
     run_dca_record,
-    verify_pydca_runtime,
 )
 
 
@@ -78,19 +76,13 @@ def main(argv: Optional[list[str]] = None) -> None:
         bootstrap_replicates=args.bootstrap_replicates,
         seed=args.seed,
     )
-    verified_runtime = verify_pydca_runtime(args.attestation)
     adapter = PydcaMfDcaAdapter(
         work_root=args.work_root,
-        attestation=verified_runtime,
+        attestation_path=args.attestation,
         pseudocount=settings.pseudocount,
         sequence_identity=settings.sequence_identity,
     )
-    provenance = DcaBackendProvenance(
-        backend=adapter.backend,
-        version=adapter.version,
-        package_sha256=adapter.package_sha256,
-        code_version=_code_version(),
-    )
+    code_version = _code_version()
     ordered = msa_depth.sort_values("protein_id")
     ordered_ids = ordered["protein_id"].astype(str).tolist()
     for row in ordered.itertuples(index=False):
@@ -102,7 +94,7 @@ def main(argv: Optional[list[str]] = None) -> None:
             output_path=args.output,
             adapter=adapter,
             settings=settings,
-            provenance=provenance,
+            code_version=code_version,
             resume=args.resume,
             compact=False,
         )

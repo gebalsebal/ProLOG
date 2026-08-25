@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import marshal
 import math
 import os
 import platform
@@ -24,7 +25,7 @@ from esmfold_experiment.msa import normalize_a3m_to_query
 
 
 DCA_SCHEMA_VERSION = 1
-ATTESTATION_SCHEMA_VERSION = 1
+ATTESTATION_SCHEMA_VERSION = 2
 PYDCA_UPSTREAM_COMMIT = "2ce39539c99d359c21b35cc4a40803abf4573747"
 PYDCA_SOURCE_REPOSITORY = "https://github.com/KIT-MBS/pydca.git"
 PYDCA_PACKAGE_SHA256 = "08001cc00c64de8c24244cfbdf0113b2b756d0945b9354f104fb3ad6c4793e28"
@@ -40,6 +41,7 @@ DCA_RUNTIME_DEPENDENCIES = {
     "scipy": "1.11.4",
 }
 _VERIFIED_RUNTIME_TOKEN = object()
+_VERIFIED_ADAPTER_TOKEN = object()
 
 
 @dataclass(frozen=True)
@@ -81,20 +83,14 @@ class DcaRunSettings:
 
 
 @dataclass(frozen=True)
-class DcaBackendProvenance:
-    backend: str
-    version: str
-    package_sha256: str
-    code_version: str
-
-
-@dataclass(frozen=True)
 class VerifiedPydcaRuntime:
     backend: str
     version: str
     package_sha256: str
     module_root: Path
     class_file: Path
+    class_file_sha256: str
+    class_runtime_sha256: str
     attestation_path: Path
     attestation_sha256: str = ""
     _verification_token: object = field(default=None, repr=False, compare=False)
@@ -173,7 +169,10 @@ def verify_pydca_runtime(
 
     path = Path(attestation_path).resolve()
     payload = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(payload, dict) or payload.get("schema_version") != 1:
+    if (
+        not isinstance(payload, dict)
+        or payload.get("schema_version") != ATTESTATION_SCHEMA_VERSION
+    ):
         raise ValueError("invalid pydca runtime attestation schema")
     backend = "pydca.meanfield_dca.meanfield_dca.MeanFieldDCA"
     required = {
@@ -186,6 +185,7 @@ def verify_pydca_runtime(
         "installed_package_sha256",
         "class_file_relative",
         "class_file_sha256",
+        "class_runtime_sha256",
         "python_version",
         "dependencies",
         "installed_distributions",
@@ -266,16 +266,21 @@ def verify_pydca_runtime(
     if payload["python_implementation"] != platform.python_implementation():
         raise ValueError("Python implementation does not match attestation")
 
-    return VerifiedPydcaRuntime(
+    runtime = VerifiedPydcaRuntime(
         backend=backend,
         version=PYDCA_UPSTREAM_COMMIT,
         package_sha256=PYDCA_PACKAGE_SHA256,
         module_root=resolved_module_root,
         class_file=resolved_class_file,
+        class_file_sha256=payload["class_file_sha256"],
+        class_runtime_sha256=payload["class_runtime_sha256"],
         attestation_path=path,
         attestation_sha256=_sha256(path),
         _verification_token=_VERIFIED_RUNTIME_TOKEN,
     )
+    if verifying_runtime_import:
+        _verify_mean_field_dca_class(runtime, MeanFieldDCA)
+    return runtime
 
 
 def _square_numeric(scores: np.ndarray) -> np.ndarray:
@@ -419,78 +424,174 @@ def _write_msa_fasta(msa: np.ndarray, destination: Path) -> None:
     destination.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def pydca_pairs_to_matrix(ranked_pairs: Any, length: int) -> np.ndarray:
+    """Parse pydca's complete FN-APC pair list into a symmetric matrix."""
+
+    if not isinstance(length, (int, np.integer)) or isinstance(length, (bool, np.bool_)):
+        raise ValueError("length must be a positive integer")
+    if length <= 0:
+        raise ValueError("length must be a positive integer")
+    scores = np.zeros((length, length), dtype=np.float64)
+    seen = set()
+    for pair, value in ranked_pairs:
+        if len(pair) != 2:
+            raise ValueError("pydca FN-APC result contains an invalid pair")
+        left, right = (int(pair[0]), int(pair[1]))
+        if not 0 <= left < right < length or (left, right) in seen:
+            raise ValueError("pydca FN-APC result contains an invalid or duplicate pair")
+        score = float(value)
+        if not math.isfinite(score):
+            raise ValueError("pydca FN-APC result contains a non-finite score")
+        seen.add((left, right))
+        scores[left, right] = scores[right, left] = score
+    expected_pairs = length * (length - 1) // 2
+    if len(seen) != expected_pairs:
+        raise ValueError("pydca FN-APC result does not contain every residue pair")
+    return scores
+
+
+def safe_alignment_path(work_root: Path, run_name: str) -> Path:
+    """Return a hash-derived alignment path contained below resolved work_root."""
+
+    root = Path(work_root).resolve()
+    digest = _run_key_digest(run_name)
+    resolved = (root / digest[:2] / digest / "normalized_msa.fasta").resolve()
+    try:
+        resolved.relative_to(root)
+    except ValueError as error:
+        raise ValueError("hashed pydca work path escapes work_root") from error
+    return resolved
+
+
+def _verify_mean_field_dca_class(
+    runtime: VerifiedPydcaRuntime, candidate_class: type
+) -> type:
+    expected_module = "pydca.meanfield_dca.meanfield_dca"
+    if getattr(candidate_class, "__module__", None) != expected_module:
+        raise ValueError("MeanFieldDCA module does not match verified backend")
+    source = inspect.getsourcefile(candidate_class)
+    if source is None:
+        raise ValueError("MeanFieldDCA source path cannot be resolved")
+    source_path = Path(source).resolve()
+    if source_path != runtime.class_file.resolve():
+        raise ValueError("MeanFieldDCA source path does not match attestation")
+    if _sha256(source_path) != runtime.class_file_sha256:
+        raise ValueError("MeanFieldDCA source hash does not match attestation")
+    if mean_field_dca_class_fingerprint(candidate_class) != runtime.class_runtime_sha256:
+        raise ValueError("MeanFieldDCA runtime code fingerprint does not match attestation")
+    return candidate_class
+
+
+def mean_field_dca_class_fingerprint(candidate_class: type) -> str:
+    """Hash class source and bound Python bytecode for monkeypatch detection."""
+
+    try:
+        source = inspect.getsource(candidate_class).encode("utf-8")
+    except (OSError, TypeError) as error:
+        raise ValueError("MeanFieldDCA runtime code fingerprint cannot be derived") from error
+    digest = hashlib.sha256(source)
+    for name, value in sorted(candidate_class.__dict__.items()):
+        functions = []
+        if inspect.isfunction(value):
+            functions.append(value)
+        elif isinstance(value, (staticmethod, classmethod)):
+            functions.append(value.__func__)
+        elif isinstance(value, property):
+            functions.extend(
+                function
+                for function in (value.fget, value.fset, value.fdel)
+                if function is not None
+            )
+        for function in functions:
+            digest.update(name.encode("utf-8"))
+            digest.update(b"\0")
+            digest.update(marshal.dumps(function.__code__))
+            digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def _load_verified_mean_field_dca(runtime: VerifiedPydcaRuntime) -> type:
+    from pydca.meanfield_dca.meanfield_dca import MeanFieldDCA
+
+    return _verify_mean_field_dca_class(runtime, MeanFieldDCA)
+
+
 class PydcaMfDcaAdapter:
     """Adapter for pydca mfDCA Frobenius coupling scores with APC."""
 
-    backend = "pydca.meanfield_dca.meanfield_dca.MeanFieldDCA"
+    __slots__ = (
+        "_adapter_token",
+        "_runtime",
+        "work_root",
+        "pseudocount",
+        "sequence_identity",
+    )
 
     def __init__(
         self,
         *,
         work_root: Path,
-        attestation: VerifiedPydcaRuntime,
-        mean_field_dca_class: Optional[type] = None,
+        attestation_path: Path,
         pseudocount: float = 0.5,
         sequence_identity: float = 0.8,
     ) -> None:
         if pseudocount != 0.5:
             raise ValueError("Task 7 requires pydca pseudocount exactly 0.5")
-        if mean_field_dca_class is None:
-            from pydca.meanfield_dca.meanfield_dca import MeanFieldDCA
-
-            mean_field_dca_class = MeanFieldDCA
-        if (
-            not isinstance(attestation, VerifiedPydcaRuntime)
-            or attestation._verification_token is not _VERIFIED_RUNTIME_TOKEN
-        ):
-            raise ValueError("verified pydca runtime attestation is required")
-        self.runtime = attestation
-        self.backend = attestation.backend
-        self.version = attestation.version
-        self.package_sha256 = attestation.package_sha256
+        runtime = verify_pydca_runtime(attestation_path)
+        _load_verified_mean_field_dca(runtime)
+        self._runtime = runtime
+        self._adapter_token = _VERIFIED_ADAPTER_TOKEN
         self.work_root = Path(work_root).resolve()
-        self.mean_field_dca_class = mean_field_dca_class
         self.pseudocount = pseudocount
         self.sequence_identity = sequence_identity
 
+    @property
+    def runtime(self) -> VerifiedPydcaRuntime:
+        return self._runtime
+
+    @property
+    def backend(self) -> str:
+        return self._runtime.backend
+
+    @property
+    def version(self) -> str:
+        return self._runtime.version
+
+    @property
+    def package_sha256(self) -> str:
+        return self._runtime.package_sha256
+
+    def revalidate_runtime(self) -> None:
+        refreshed = verify_pydca_runtime(self._runtime.attestation_path)
+        identity = lambda runtime: (
+            runtime.backend,
+            runtime.version,
+            runtime.package_sha256,
+            runtime.module_root,
+            runtime.class_file,
+            runtime.class_file_sha256,
+            runtime.class_runtime_sha256,
+            runtime.attestation_sha256,
+        )
+        if identity(refreshed) != identity(self._runtime):
+            raise ValueError("pydca runtime identity changed after adapter construction")
+        _load_verified_mean_field_dca(refreshed)
+
     def alignment_path(self, run_name: str) -> Path:
-        digest = _run_key_digest(run_name)
-        destination = self.work_root / digest[:2] / digest / "normalized_msa.fasta"
-        resolved = destination.resolve()
-        try:
-            resolved.relative_to(self.work_root)
-        except ValueError as error:
-            raise ValueError("hashed pydca work path escapes work_root") from error
-        return resolved
+        return safe_alignment_path(self.work_root, run_name)
 
     def score(self, msa: np.ndarray, *, run_name: str) -> np.ndarray:
         matrix = np.asarray(msa).astype("U1", copy=False)
         alignment = self.alignment_path(run_name)
         _write_msa_fasta(matrix, alignment)
-        model = self.mean_field_dca_class(
+        mean_field_dca_class = _load_verified_mean_field_dca(self._runtime)
+        model = mean_field_dca_class(
             str(alignment),
             "protein",
             pseudocount=self.pseudocount,
             seqid=self.sequence_identity,
         )
-        ranked = model.compute_sorted_FN_APC()
-        scores = np.zeros((matrix.shape[1], matrix.shape[1]), dtype=np.float64)
-        seen = set()
-        for pair, value in ranked:
-            if len(pair) != 2:
-                raise ValueError("pydca FN-APC result contains an invalid pair")
-            left, right = (int(pair[0]), int(pair[1]))
-            if not 0 <= left < right < matrix.shape[1] or (left, right) in seen:
-                raise ValueError("pydca FN-APC result contains an invalid or duplicate pair")
-            score = float(value)
-            if not math.isfinite(score):
-                raise ValueError("pydca FN-APC result contains a non-finite score")
-            seen.add((left, right))
-            scores[left, right] = scores[right, left] = score
-        expected_pairs = matrix.shape[1] * (matrix.shape[1] - 1) // 2
-        if len(seen) != expected_pairs:
-            raise ValueError("pydca FN-APC result does not contain every residue pair")
-        return scores
+        return pydca_pairs_to_matrix(model.compute_sorted_FN_APC(), matrix.shape[1])
 
 
 def _sha256(path: Path) -> str:
@@ -590,42 +691,30 @@ def compact_dca_records(
     return rows
 
 
-def run_dca_record(
+def _run_dca_record_core(
     *,
     protein_id: str,
     normalized_msa_path: Path,
     neff: float,
     structure_truth_path: Optional[Path],
     output_path: Path,
-    adapter: Any,
+    score_function: Callable[..., np.ndarray],
+    alignment_path_function: Callable[[str], Path],
     settings: DcaRunSettings,
-    provenance: DcaBackendProvenance,
+    backend: str,
+    backend_version: str,
+    backend_package_sha256: str,
+    backend_attestation_sha256: str,
+    code_version: str,
     resume: bool,
     compact: bool = True,
 ) -> dict[str, Any]:
-    """Compute and atomically publish one resumable per-protein DCA record."""
+    """Shared record mechanics after the backend provenance boundary."""
 
     msa_path = Path(normalized_msa_path)
     truth_path = Path(structure_truth_path) if structure_truth_path else None
     normalized = normalize_a3m_to_query(msa_path)
     length = normalized.msa.shape[1]
-    expected_backend = (
-        adapter.backend,
-        adapter.version,
-        adapter.package_sha256,
-    )
-    observed_backend = (
-        provenance.backend,
-        provenance.version,
-        provenance.package_sha256,
-    )
-    if observed_backend != expected_backend:
-        raise ValueError("backend provenance does not match verified adapter attestation")
-    if (
-        settings.pseudocount != adapter.pseudocount
-        or settings.sequence_identity != adapter.sequence_identity
-    ):
-        raise ValueError("runner settings do not match verified adapter parameters")
     per_protein_seed = int.from_bytes(
         hashlib.sha256(f"{settings.seed}:{protein_id}".encode()).digest()[:8], "big"
     )
@@ -634,10 +723,10 @@ def run_dca_record(
         "neff": float(neff),
         "normalized_msa_sha256": _sha256(msa_path),
         "structure_truth_sha256": _sha256(truth_path) if truth_path else None,
-        "backend": provenance.backend,
-        "backend_version": provenance.version,
-        "backend_package_sha256": provenance.package_sha256,
-        "backend_attestation_sha256": adapter.runtime.attestation_sha256,
+        "backend": backend,
+        "backend_version": backend_version,
+        "backend_package_sha256": backend_package_sha256,
+        "backend_attestation_sha256": backend_attestation_sha256,
         "pseudocount": settings.pseudocount,
         "sequence_identity": settings.sequence_identity,
         "long_range_separation": settings.long_range_separation,
@@ -645,7 +734,7 @@ def run_dca_record(
         "bootstrap_replicates": settings.bootstrap_replicates,
         "bootstrap_seed": per_protein_seed,
         "schema_version": DCA_SCHEMA_VERSION,
-        "code_version": provenance.code_version,
+        "code_version": code_version,
     }
     signature = _canonical_digest(resume_inputs)
     record_path = _record_path(Path(output_path), protein_id)
@@ -659,7 +748,7 @@ def run_dca_record(
     if neff < settings.minimum_neff or length < settings.long_range_separation:
         score_matrix = np.zeros((length, length), dtype=np.float64)
     else:
-        score_matrix = adapter.score(normalized.msa, run_name=protein_id)
+        score_matrix = score_function(normalized.msa, run_name=protein_id)
     signal = summarize_dca_signal(
         score_matrix, neff, length, settings.long_range_separation
     )
@@ -668,7 +757,9 @@ def run_dca_record(
             normalized.msa,
             settings.bootstrap_replicates,
             per_protein_seed,
-            scorer=lambda sample: adapter.score(sample, run_name=f"{protein_id}/bootstrap"),
+            scorer=lambda sample: score_function(
+                sample, run_name=f"{protein_id}/bootstrap"
+            ),
             separation=settings.long_range_separation,
             top_count=length,
         )
@@ -705,13 +796,13 @@ def run_dca_record(
         "length": length,
         "neff": float(neff),
         "normalized_msa_path": str(msa_path),
-        "backend": provenance.backend,
-        "backend_version": provenance.version,
+        "backend": backend,
+        "backend_version": backend_version,
         "parameters": asdict(settings),
         "execution_provenance": {
-            "code_version": provenance.code_version,
+            "code_version": code_version,
             "backend_alignment_path": (
-                str(adapter.alignment_path(protein_id))
+                str(alignment_path_function(protein_id))
                 if signal.status == "ok"
                 else None
             ),
@@ -722,7 +813,7 @@ def run_dca_record(
                 {
                     "protein_id": protein_id,
                     "safe_key_sha256": _run_key_digest(protein_id),
-                    "alignment_path": str(adapter.alignment_path(protein_id)),
+                    "alignment_path": str(alignment_path_function(protein_id)),
                 }
                 if signal.status == "ok"
                 else None
@@ -740,3 +831,85 @@ def run_dca_record(
     if compact:
         compact_dca_records(Path(output_path), [protein_id])
     return row
+
+
+def run_dca_record(
+    *,
+    protein_id: str,
+    normalized_msa_path: Path,
+    neff: float,
+    structure_truth_path: Optional[Path],
+    output_path: Path,
+    adapter: PydcaMfDcaAdapter,
+    settings: DcaRunSettings,
+    code_version: str,
+    resume: bool,
+    compact: bool = True,
+) -> dict[str, Any]:
+    """Run one record only through the exact sealed and revalidated pydca adapter."""
+
+    if (
+        type(adapter) is not PydcaMfDcaAdapter
+        or getattr(adapter, "_adapter_token", None) is not _VERIFIED_ADAPTER_TOKEN
+        or adapter.runtime._verification_token is not _VERIFIED_RUNTIME_TOKEN
+    ):
+        raise TypeError("run_dca_record requires the exact verified PydcaMfDcaAdapter")
+    adapter.revalidate_runtime()
+    if (
+        settings.pseudocount != adapter.pseudocount
+        or settings.sequence_identity != adapter.sequence_identity
+    ):
+        raise ValueError("runner settings do not match verified adapter parameters")
+    return _run_dca_record_core(
+        protein_id=protein_id,
+        normalized_msa_path=normalized_msa_path,
+        neff=neff,
+        structure_truth_path=structure_truth_path,
+        output_path=output_path,
+        score_function=adapter.score,
+        alignment_path_function=adapter.alignment_path,
+        settings=settings,
+        backend=adapter.backend,
+        backend_version=adapter.version,
+        backend_package_sha256=adapter.package_sha256,
+        backend_attestation_sha256=adapter.runtime.attestation_sha256,
+        code_version=code_version,
+        resume=resume,
+        compact=compact,
+    )
+
+
+def _run_dca_record_for_test(
+    *,
+    protein_id: str,
+    normalized_msa_path: Path,
+    neff: float,
+    structure_truth_path: Optional[Path],
+    output_path: Path,
+    score_function: Callable[..., np.ndarray],
+    alignment_path_function: Callable[[str], Path],
+    settings: DcaRunSettings,
+    code_version: str,
+    resume: bool,
+    compact: bool = True,
+) -> dict[str, Any]:
+    """Test-only score seam that is structurally unable to claim pydca identity."""
+
+    test_identity = hashlib.sha256(b"test-only-dca-score-function").hexdigest()
+    return _run_dca_record_core(
+        protein_id=protein_id,
+        normalized_msa_path=normalized_msa_path,
+        neff=neff,
+        structure_truth_path=structure_truth_path,
+        output_path=output_path,
+        score_function=score_function,
+        alignment_path_function=alignment_path_function,
+        settings=settings,
+        backend="test-only.dca.ScoreFunction",
+        backend_version="test-only-v1",
+        backend_package_sha256=test_identity,
+        backend_attestation_sha256=test_identity,
+        code_version=code_version,
+        resume=resume,
+        compact=compact,
+    )

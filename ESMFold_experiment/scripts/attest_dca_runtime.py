@@ -23,6 +23,7 @@ from esmfold_experiment.dca import (
     _runtime_dependency_versions,
     _sha256,
     deterministic_package_sha256,
+    mean_field_dca_class_fingerprint,
     verify_pydca_runtime,
 )
 from esmfold_experiment.io import atomic_write_json
@@ -69,6 +70,7 @@ def main() -> None:
         "installed_package_sha256": installed_hash,
         "class_file_relative": class_relative,
         "class_file_sha256": _sha256(class_file),
+        "class_runtime_sha256": mean_field_dca_class_fingerprint(MeanFieldDCA),
         "python_version": platform.python_version(),
         "python_implementation": platform.python_implementation(),
         "dependencies": dependencies,
