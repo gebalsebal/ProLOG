@@ -165,7 +165,24 @@ pseudo-perplexity는 가용 GPU memory에 맞춰 position batch 크기를 선택
 기록하고 명시적으로 설정된 windowing policy가 없으면 primary analysis에서
 제외한다.
 
-### 5. 분석
+### 5. DCA coupling
+
+trRosetta MSA에서 `pydca` mfDCA의 Frobenius-norm coupling score와 APC 보정
+score를 계산한다. primary DCA 실행은 pseudocount 0.5를 사용한다. insertion을
+제거하고 query residue에 대응하는 column만 유지한 MSA와 실행 parameter를
+protein별 manifest에 기록한다.
+
+구조 정답을 사용하지 않는 `Neff/L`, top-L long-range APC score 평균, eligible
+pair background 중앙값과의 score gap, MSA bootstrap에서 top-L pair 순위 안정성을
+evolutionary-signal OOD feature로 저장한다. DCA를 신뢰하기 어려운 shallow MSA는
+억지로 coupling score를 만들지 않고 `dca_insufficient_depth`로 표시한다.
+
+DCA predicted contact의 long-range P@L도 비교 baseline으로 계산하지만, 실제
+구조를 사용하는 이 값은 OOD label을 만드는 데 사용하지 않는다. sequence OOD,
+evolutionary-signal OOD, 두 조건을 모두 만족하는 strict OOD를 별도 column으로
+유지한다.
+
+### 6. 분석
 
 stable protein ID를 기준으로 dataset, MSA, UniRef50, UniRef90, contact,
 perplexity 결과를 join한다. 150M과 650M checkpoint 결과를 분리해 보고하며
@@ -174,6 +191,7 @@ perplexity 결과를 join한다. 150M과 650M checkpoint 결과를 분리해 보
 - bootstrap confidence interval을 포함한 Spearman·Pearson association
 - ESMFold figure와 비교 가능한 log-scale hit-count bin
 - hit, identity, coverage, Neff bin별 P@L 및 pseudo-perplexity 추세
+- DCA coupling strength·stability와 ESM-2 P@L·pseudo-perplexity의 관계
 - 모델별 pseudo-perplexity(x축)–long-range P@L(y축) 산점도. 각 점은 한
   protein이며 stable protein ID를 보존한다. hit 수, maximum identity,
   sequence OOD, evolutionary-signal OOD를 색상 또는 panel로 구분한다.
@@ -195,6 +213,7 @@ result에는 최소한 다음 필드를 포함한다.
 
 - sequence metadata와 length
 - trRosetta MSA depth와 Neff
+- DCA APC coupling 요약, bootstrap 안정성, DCA contact P@L과 실행 상태
 - UniRef50·UniRef90 hit 수
 - maximum identity와 coverage 지표
 - proxy OOD label
