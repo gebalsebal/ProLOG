@@ -7,3 +7,8 @@ __pycache__/
 # Large downloaded and generated experiment artifacts.
 data/raw/
 data/work/
+results/*
+!results/final/
+!results/final/**
+!results/fixtures/
+!results/fixtures/**

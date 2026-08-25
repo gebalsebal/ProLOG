@@ -5,13 +5,17 @@ import os
 import subprocess
 import sys
 import tarfile
+import threading
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Optional
+from typing import Iterator, List, Optional, Tuple
 
 import pytest
 
 from esmfold_experiment.download import (
+    append_jsonl_atomic,
     download_atomic,
     extract_members_atomic,
     stream_extract_members_atomic,
@@ -36,6 +40,39 @@ def _tar_gz(path: Path, members: list[tuple[str, bytes]]) -> bytes:
     return path.read_bytes()
 
 
+@contextmanager
+def _http_source(payload: bytes) -> Iterator[Tuple[str, List[Optional[str]]]]:
+    requests: List[Optional[str]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            range_header = self.headers.get("Range")
+            requests.append(range_header)
+            if range_header == f"bytes={len(payload)}-":
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{len(payload)}")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        host, port = server.server_address
+        yield f"http://{host}:{port}/fixture.bin", requests
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+
+
 def test_download_atomic_resumes_a_partial_file_and_renames_it(
     tmp_path: Path,
 ) -> None:
@@ -54,6 +91,33 @@ def test_download_atomic_resumes_a_partial_file_and_renames_it(
     assert record.observed_bytes == 1000
     assert record.resumed_from_bytes == 317
     assert record.checksum == hashlib.sha256(payload).hexdigest()
+
+
+def test_download_atomic_commits_a_complete_valid_partial_without_eof_range(
+    tmp_path: Path,
+) -> None:
+    payload = b"complete partial"
+    destination = tmp_path / "artifact.bin"
+    partial = destination.with_name("artifact.bin.partial")
+    partial.write_bytes(payload)
+
+    with _http_source(payload) as (url, requests):
+        record = download_atomic(
+            Source(
+                name="fixture",
+                url=url,
+                expected_bytes=len(payload),
+                checksum_algorithm="sha256",
+                checksum=hashlib.sha256(payload).hexdigest(),
+            ),
+            destination,
+            8.0,
+        )
+
+    assert requests == []
+    assert destination.read_bytes() == payload
+    assert not partial.exists()
+    assert record.resumed_from_bytes == len(payload)
 
 
 def test_download_atomic_rejects_wrong_expected_size_without_replacing_destination(
@@ -84,6 +148,18 @@ def test_download_atomic_refuses_when_download_would_consume_free_space_reserve(
 
     with pytest.raises(OSError, match="preserve.*8.00 GiB"):
         download_atomic(_source(origin, expected_bytes=10), tmp_path / "artifact.bin", 8.0)
+
+    assert not (tmp_path / "artifact.bin.partial").exists()
+
+
+def test_download_atomic_requires_expected_size_for_materialized_downloads(
+    tmp_path: Path,
+) -> None:
+    origin = tmp_path / "origin.bin"
+    origin.write_bytes(b"unknown length")
+
+    with pytest.raises(ValueError, match="expected_bytes.*materialized"):
+        download_atomic(_source(origin), tmp_path / "artifact.bin", 8.0)
 
     assert not (tmp_path / "artifact.bin.partial").exists()
 
@@ -185,6 +261,81 @@ def test_extract_members_atomic_cleans_partials_when_final_replace_fails(
     assert list(tmp_path.glob("*.partial")) == []
 
 
+def test_extract_members_atomic_rolls_back_when_second_replace_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive = tmp_path / "fixture.tar.gz"
+    _tar_gz(
+        archive,
+        [("release/one.fasta", b"new one"), ("release/two.fasta", b"new two")],
+    )
+    destination_one = tmp_path / "one.fasta"
+    destination_two = tmp_path / "two.fasta"
+    destination_one.write_bytes(b"old one")
+    destination_two.write_bytes(b"old two")
+    real_replace = os.replace
+    replacement_count = 0
+
+    def fail_second_replacement(source: Path, destination: Path) -> None:
+        nonlocal replacement_count
+        if str(source).endswith(".partial"):
+            replacement_count += 1
+            if replacement_count == 2:
+                raise OSError("second replace failed")
+        real_replace(source, destination)
+
+    monkeypatch.setattr(
+        "esmfold_experiment.download.os.replace", fail_second_replacement
+    )
+
+    with pytest.raises(OSError, match="second replace failed"):
+        extract_members_atomic(
+            archive,
+            {"one.fasta": destination_one, "two.fasta": destination_two},
+        )
+
+    assert destination_one.read_bytes() == b"old one"
+    assert destination_two.read_bytes() == b"old two"
+    assert list(tmp_path.glob("*.partial")) == []
+    assert list(tmp_path.glob("*.backup")) == []
+
+
+def test_append_jsonl_atomic_repairs_truncated_tail_before_appending(
+    tmp_path: Path,
+) -> None:
+    manifest = tmp_path / "downloads.jsonl"
+    manifest.write_text(
+        '{"run": "complete"}\n{"run": "interrupted"', encoding="utf-8"
+    )
+
+    append_jsonl_atomic(manifest, [{"run": "replacement"}, {"run": "member"}])
+
+    records = [json.loads(line) for line in manifest.read_text().splitlines()]
+    assert records == [
+        {"run": "complete"},
+        {"run": "replacement"},
+        {"run": "member"},
+    ]
+
+
+def test_append_jsonl_atomic_preserves_manifest_when_replace_is_interrupted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest = tmp_path / "downloads.jsonl"
+    manifest.write_text('{"run": "previous"}\n', encoding="utf-8")
+
+    def fail_replace(source: Path, destination: Path) -> None:
+        raise OSError("interrupted")
+
+    monkeypatch.setattr("esmfold_experiment.download.os.replace", fail_replace)
+
+    with pytest.raises(OSError, match="interrupted"):
+        append_jsonl_atomic(manifest, [{"run": "new"}])
+
+    assert manifest.read_text(encoding="utf-8") == '{"run": "previous"}\n'
+    assert list(tmp_path.glob(".*.tmp")) == []
+
+
 def test_stream_extract_hashes_complete_archive_without_materializing_it(
     tmp_path: Path,
 ) -> None:
@@ -240,8 +391,8 @@ def test_download_cli_uses_local_sources_and_writes_jsonl_provenance(
     compressed = _tar_gz(
         archive,
         [
-            ("release/exact50.fasta", b">50\nAAAA\n"),
-            ("release/exact90.fasta", b">90\nCCCC\n"),
+            ("release/uniref50.fasta", b">50\nAAAA\n"),
+            ("release/uniref90.fasta", b">90\nCCCC\n"),
         ],
     )
     config = tmp_path / "config.yaml"
@@ -286,9 +437,9 @@ dca:
             "--checksum",
             hashlib.md5(compressed).hexdigest(),
             "--uniref50-member-basename",
-            "exact50.fasta",
+            "uniref50.fasta",
             "--uniref90-member-basename",
-            "exact90.fasta",
+            "uniref90.fasta",
         ],
         check=False,
         capture_output=True,
@@ -309,6 +460,81 @@ dca:
     assert records[0]["checksum"] == hashlib.md5(compressed).hexdigest()
     assert records[0]["final_path"] is None
     assert {record["member_name"] for record in records[1:]} == {
-        "release/exact50.fasta",
-        "release/exact90.fasta",
+        "release/uniref50.fasta",
+        "release/uniref90.fasta",
     }
+
+
+@pytest.mark.parametrize(
+    ("member50", "member90", "message"),
+    [
+        ("uniref100.fasta", "uniref90.fasta", "UniRef50"),
+        ("uniref90.fasta", "uniref50.fasta", "UniRef50"),
+        ("uniref50.xml", "uniref90.fasta", "FASTA"),
+        ("uniref50.fasta", "uniref90.xml", "FASTA"),
+        ("proteins.fasta", "uniref90.fasta", "UniRef50"),
+        ("uniref50.fasta", "uniref50.fasta", "distinct"),
+    ],
+)
+def test_download_cli_rejects_invalid_uniref_member_selectors(
+    tmp_path: Path, member50: str, member90: str, message: str
+) -> None:
+    archive = tmp_path / "fixture.tar.gz"
+    compressed = _tar_gz(
+        archive,
+        [
+            ("release/uniref50.fasta", b">50\nAAAA\n"),
+            ("release/uniref90.fasta", b">90\nCCCC\n"),
+        ],
+    )
+    config = tmp_path / "config.yaml"
+    config.write_text(
+        """paths:
+  data_root: data
+  results_root: results
+  manifests_root: manifests
+thresholds:
+  identity: 0.3
+  query_coverage: 0.8
+  e_value: 1.0
+  contact_distance_angstrom: 8.0
+  long_range_separation: 24
+runtime:
+  minimum_free_gib: 8.0
+dca:
+  pseudocount: 0.5
+  minimum_neff: 32
+  bootstrap_replicates: 20
+""",
+        encoding="utf-8",
+    )
+    script = Path(__file__).parents[1] / "scripts" / "download_data.py"
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(Path(__file__).parents[1] / "src")
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--config",
+            str(config),
+            "--dataset",
+            "uniref",
+            "--source-url",
+            archive.resolve().as_uri(),
+            "--expected-bytes",
+            str(len(compressed)),
+            "--uniref50-member-basename",
+            member50,
+            "--uniref90-member-basename",
+            member90,
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+    assert result.returncode != 0
+    assert message in result.stderr
+    assert not (tmp_path / "manifests" / "downloads.jsonl").exists()

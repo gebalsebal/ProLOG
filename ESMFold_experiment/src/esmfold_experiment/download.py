@@ -2,15 +2,17 @@
 
 import contextlib
 import hashlib
+import json
 import os
 import shutil
 import tarfile
+import tempfile
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import BinaryIO, Dict, Iterator, List, Mapping, Optional, Tuple
+from typing import Any, BinaryIO, Dict, Iterable, Iterator, List, Mapping, Optional, Tuple
 
 from esmfold_experiment.config import MINIMUM_FREE_GIB
 from esmfold_experiment.sources import Source
@@ -115,6 +117,8 @@ def download_atomic(
     """Download *source* through a resumable sibling `.partial` file."""
 
     destination = Path(destination)
+    if source.expected_bytes is None:
+        raise ValueError("expected_bytes is required for materialized downloads")
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.exists():
         try:
@@ -140,6 +144,24 @@ def download_atomic(
     ):
         partial.unlink()
     initial_offset = partial.stat().st_size if partial.exists() else 0
+    if initial_offset == source.expected_bytes:
+        try:
+            observed, algorithm, checksum = _validate_download(source, partial)
+        except ValueError:
+            partial.unlink()
+            initial_offset = 0
+        else:
+            os.replace(partial, destination)
+            return DownloadRecord(
+                source.url,
+                source.expected_bytes,
+                observed,
+                _timestamp(),
+                algorithm,
+                checksum,
+                destination.resolve(),
+                initial_offset,
+            )
     remaining = (
         max(source.expected_bytes - initial_offset, 0)
         if source.expected_bytes is not None
@@ -264,13 +286,38 @@ def _scan_members(
 
 
 def _commit_extractions(pending: List[Tuple[Path, Path]]) -> None:
+    backups: Dict[Path, Path] = {}
+    committed = set()
     try:
+        for _, destination in pending:
+            if destination.exists():
+                descriptor, backup_name = tempfile.mkstemp(
+                    dir=destination.parent,
+                    prefix=f".{destination.name}.",
+                    suffix=".backup",
+                )
+                os.close(descriptor)
+                backup = Path(backup_name)
+                backup.unlink()
+                os.link(destination, backup)
+                backups[destination] = backup
         for partial, destination in pending:
             os.replace(partial, destination)
+            committed.add(destination)
     except BaseException:
+        for destination in committed:
+            backup = backups.get(destination)
+            if backup is None:
+                destination.unlink(missing_ok=True)
+            else:
+                os.replace(backup, destination)
         for partial, _ in pending:
             partial.unlink(missing_ok=True)
+        for backup in backups.values():
+            backup.unlink(missing_ok=True)
         raise
+    for backup in backups.values():
+        backup.unlink(missing_ok=True)
 
 
 def extract_members_atomic(
@@ -282,6 +329,55 @@ def extract_members_atomic(
         records, pending = _scan_members(handle, members)
     _commit_extractions(pending)
     return records
+
+
+def append_jsonl_atomic(
+    path: Path, records: Iterable[Mapping[str, Any]]
+) -> None:
+    """Append complete JSON records through a validated atomic rewrite."""
+
+    manifest = Path(path)
+    existing_lines: List[str] = []
+    if manifest.exists():
+        text = manifest.read_text(encoding="utf-8")
+        lines = text.splitlines()
+        last_nonempty = max(
+            (index for index, line in enumerate(lines) if line.strip()), default=-1
+        )
+        for index, line in enumerate(lines):
+            if not line.strip():
+                continue
+            try:
+                json.loads(line)
+            except json.JSONDecodeError:
+                if index == last_nonempty and not text.endswith(("\n", "\r")):
+                    break
+                raise
+            existing_lines.append(line)
+
+    new_lines = [json.dumps(record, sort_keys=True) for record in records]
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    temporary: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="",
+            dir=manifest.parent,
+            prefix=f".{manifest.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            temporary = Path(handle.name)
+            for line in existing_lines + new_lines:
+                handle.write(line + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, manifest)
+        temporary = None
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 class _HashingReader:

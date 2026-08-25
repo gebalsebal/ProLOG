@@ -1,3 +1,4 @@
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -134,3 +135,21 @@ def test_primary_config_uses_fractional_scientific_defaults() -> None:
     assert config.dca.pseudocount == 0.5
     assert config.dca.minimum_neff == 32.0
     assert config.dca.bootstrap_replicates == 20
+
+
+def test_generated_results_are_ignored_but_compact_final_outputs_are_trackable() -> None:
+    project_root = Path(__file__).parents[1]
+
+    generated = subprocess.run(
+        ["git", "check-ignore", "--no-index", "-q", "results/generated/bulk.tsv"],
+        cwd=project_root,
+        check=False,
+    )
+    compact = subprocess.run(
+        ["git", "check-ignore", "--no-index", "-q", "results/final/summary.tsv"],
+        cwd=project_root,
+        check=False,
+    )
+
+    assert generated.returncode == 0
+    assert compact.returncode == 1

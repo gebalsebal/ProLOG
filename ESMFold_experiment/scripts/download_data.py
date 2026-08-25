@@ -2,14 +2,14 @@
 """Download verified experiment inputs and record JSONL provenance."""
 
 import argparse
-import json
-import os
+import re
 from dataclasses import asdict, replace
-from pathlib import Path
-from typing import Any, Iterable, Mapping, Optional
+from pathlib import Path, PurePosixPath
+from typing import Any, Iterable, List, Mapping, Optional
 
 from esmfold_experiment.config import load_config
 from esmfold_experiment.download import (
+    append_jsonl_atomic,
     download_atomic,
     stream_extract_members_atomic,
 )
@@ -33,14 +33,22 @@ def _append_manifest(
     records: Iterable[object],
     extra: Optional[Mapping[str, Any]] = None,
 ) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as handle:
-        for record in records:
-            payload = dict(_json_record(record))
-            payload.update(extra or {})
-            handle.write(json.dumps(payload, sort_keys=True) + "\n")
-        handle.flush()
-        os.fsync(handle.fileno())
+    payloads: List[Mapping[str, Any]] = []
+    for record in records:
+        payload = dict(_json_record(record))
+        payload.update(extra or {})
+        payloads.append(payload)
+    append_jsonl_atomic(path, payloads)
+
+
+def _validate_uniref_member(basename: str, label: str) -> None:
+    if PurePosixPath(basename).name != basename:
+        raise ValueError(f"{label} selector must be an exact archive basename")
+    if not basename.casefold().endswith((".fasta", ".fasta.gz")):
+        raise ValueError(f"{label} selector must name a FASTA member")
+    pattern = rf"^{label.casefold()}(?:[._-][a-z0-9]+)*\.fasta(?:\.gz)?$"
+    if re.fullmatch(pattern, basename.casefold()) is None:
+        raise ValueError(f"{label} selector must be label-specific")
 
 
 def _uniref_output_name(label: str, member_basename: str) -> str:
@@ -87,6 +95,10 @@ def main() -> None:
             "UniRef extraction requires exact --uniref50-member-basename and "
             "--uniref90-member-basename values discovered from authoritative metadata"
         )
+    if member50 == member90:
+        raise ValueError("UniRef50 and UniRef90 member selectors must be distinct")
+    _validate_uniref_member(member50, "UniRef50")
+    _validate_uniref_member(member90, "UniRef90")
     if args.source_url:
         source = Source(
             name="uniref",
@@ -117,8 +129,11 @@ def main() -> None:
         },
         config.runtime.minimum_free_gib,
     )
-    _append_manifest(manifest, [download_record], {"dataset": "uniref"})
-    _append_manifest(manifest, extraction_records, {"dataset": "uniref"})
+    _append_manifest(
+        manifest,
+        [download_record, *extraction_records],
+        {"dataset": "uniref"},
+    )
 
 
 if __name__ == "__main__":
