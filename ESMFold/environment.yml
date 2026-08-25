@@ -4,9 +4,9 @@ channels:
   - bioconda
   - pytorch
 dependencies:
-  - conda-forge::python=3.7
+  - conda-forge::python=3.9
   - conda-forge::setuptools=59.5.0
-  - conda-forge::pip
+  - conda-forge::pip<24.1
   - conda-forge::openmm=7.5.1
   - conda-forge::pdbfixer
   - conda-forge::cudatoolkit==11.3.*
@@ -14,7 +14,7 @@ dependencies:
   - conda-forge::fairscale
   - conda-forge::omegaconf
   - conda-forge::hydra-core
-  - conda-forge::pandas
+  - conda-forge::pandas<2
   - conda-forge::pytest
   - bioconda::hmmer==3.3.2
   - bioconda::hhsuite==3.3.0
@@ -34,3 +34,5 @@ dependencies:
       - pytorch_lightning==1.5.10
       - wandb==0.12.21
       - git+https://github.com/NVIDIA/dllogger.git
+      - "fair-esm[esmfold]"
+      - "openfold @ git+https://github.com/aqlaboratory/openfold.git@4b41059694619831a7db195b7e0988fc4ff3a307"
