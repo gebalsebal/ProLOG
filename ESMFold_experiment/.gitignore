@@ -13,3 +13,5 @@ results/*
 !results/final/**
 !results/fixtures/
 !results/fixtures/**
+
+.tools/

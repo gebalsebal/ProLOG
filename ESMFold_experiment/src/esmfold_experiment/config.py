@@ -40,11 +40,20 @@ class DCAConfig:
 
 
 @dataclass(frozen=True)
+class MMseqsConfig:
+    binary: Path
+    batch_size: int
+    threads: int
+    reclaim_temp: bool
+
+
+@dataclass(frozen=True)
 class ExperimentConfig:
     paths: PathsConfig
     thresholds: ThresholdsConfig
     runtime: RuntimeConfig
     dca: DCAConfig
+    mmseqs: MMseqsConfig
 
 
 def _mapping(value: Any, field: str) -> Mapping[str, Any]:
@@ -61,6 +70,13 @@ def _number(section: Mapping[str, Any], field: str) -> float:
     if not math.isfinite(number):
         raise ValueError(f"{field} must be finite")
     return number
+
+
+def _boolean(section: Mapping[str, Any], field: str) -> bool:
+    value = section.get(field)
+    if not isinstance(value, bool):
+        raise ValueError(f"{field} must be a boolean")
+    return value
 
 
 def _integer(section: Mapping[str, Any], field: str) -> int:
@@ -113,6 +129,12 @@ def load_config(path: Path) -> ExperimentConfig:
     thresholds = _mapping(document.get("thresholds"), "thresholds")
     runtime = _mapping(document.get("runtime"), "runtime")
     dca = _mapping(document.get("dca"), "dca")
+    mmseqs = _mapping(document.get("mmseqs", {
+        "binary": "../.tools/mmseqs-18-8cc5c/mmseqs/bin/mmseqs",
+        "batch_size": 128,
+        "threads": 8,
+        "reclaim_temp": True,
+    }), "mmseqs")
     minimum_free_gib = _number(runtime, "minimum_free_gib")
     if minimum_free_gib < MINIMUM_FREE_GIB:
         raise ValueError(f"minimum_free_gib must be at least {MINIMUM_FREE_GIB:g} GiB")
@@ -135,5 +157,11 @@ def load_config(path: Path) -> ExperimentConfig:
             pseudocount=_fraction(dca, "pseudocount", allow_zero=True),
             minimum_neff=_positive(dca, "minimum_neff"),
             bootstrap_replicates=_positive_integer(dca, "bootstrap_replicates"),
+        ),
+        mmseqs=MMseqsConfig(
+            binary=_resolve_path(config_path.parent, mmseqs.get("binary"), "binary"),
+            batch_size=_positive_integer(mmseqs, "batch_size"),
+            threads=_positive_integer(mmseqs, "threads"),
+            reclaim_temp=_boolean(mmseqs, "reclaim_temp"),
         ),
     )

@@ -1,0 +1,409 @@
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Optional
+
+import pandas as pd
+import pytest
+
+from esmfold_experiment.mmseqs import (
+    MMSEQS_COLUMNS,
+    SimilarityThresholds,
+    batch_is_complete,
+    classify_proxy_ood,
+    parse_mmseqs_tsv,
+    run_mmseqs_command,
+    summarize_hits,
+    write_batch_manifest,
+)
+
+
+THRESHOLDS = SimilarityThresholds(
+    identity=0.30,
+    primary_coverage=0.80,
+    coverage_thresholds=(0.50, 0.70, 0.80, 0.90),
+    evalue=1.0,
+)
+
+
+def _hits(*rows: tuple[object, ...]) -> pd.DataFrame:
+    return pd.DataFrame(rows, columns=MMSEQS_COLUMNS)
+
+
+def test_parse_empty_mmseqs_tsv_has_typed_schema(tmp_path: Path) -> None:
+    path = tmp_path / "empty.tsv"
+    path.write_text("", encoding="utf-8")
+
+    hits = parse_mmseqs_tsv(path)
+
+    assert list(hits.columns) == list(MMSEQS_COLUMNS)
+    assert hits.empty
+    assert hits["query"].dtype == object
+    assert hits["pident"].dtype.kind == "f"
+
+
+def test_parse_normalizes_percent_identity_once_and_preserves_coverages(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "hits.tsv"
+    path.write_text(
+        "q1\tt1\t1e-20\t80\t42.5\t85\t1\t85\t100\t2\t86\t120\t0.85\t0.708333\n",
+        encoding="utf-8",
+    )
+
+    hits = parse_mmseqs_tsv(path)
+
+    assert hits.loc[0, "pident"] == pytest.approx(0.425)
+    assert hits.loc[0, "qcov"] == pytest.approx(0.85)
+    assert hits.loc[0, "tcov"] == pytest.approx(0.708333)
+    summary = summarize_hits(hits, THRESHOLDS)
+    assert summary.loc[0, "max_identity_all"] == pytest.approx(0.425)
+
+
+def test_summarize_filters_evalue_strictly_below_one_and_deduplicates_targets() -> None:
+    hits = _hits(
+        ("q1", "duplicate", 1e-4, 50.0, 0.35, 80, 1, 80, 100, 1, 80, 100, 0.80, 0.80),
+        ("q1", "duplicate", 1e-6, 60.0, 0.40, 85, 1, 85, 100, 1, 85, 100, 0.85, 0.85),
+        ("q1", "boundary", 1.0, 100.0, 0.99, 100, 1, 100, 100, 1, 100, 100, 1.0, 1.0),
+    )
+
+    summary = summarize_hits(hits, THRESHOLDS)
+
+    assert summary.loc[0, "hit_count"] == 1
+    assert summary.loc[0, "max_identity_all"] == pytest.approx(0.40)
+    assert summary.loc[0, "selected_target"] == "duplicate"
+    assert summary.loc[0, "selected_evalue"] == pytest.approx(1e-6)
+
+
+def test_summarize_keeps_all_hit_max_separate_from_four_coverage_maxima() -> None:
+    hits = _hits(
+        ("q1", "short", 1e-30, 100.0, 0.90, 40, 1, 40, 100, 1, 40, 100, 0.40, 0.40),
+        ("q1", "half", 1e-20, 90.0, 0.70, 50, 1, 50, 100, 1, 50, 100, 0.50, 0.50),
+        ("q1", "seventy", 1e-15, 80.0, 0.60, 70, 1, 70, 100, 1, 70, 100, 0.70, 0.70),
+        ("q1", "eighty", 1e-10, 70.0, 0.50, 80, 1, 80, 100, 1, 80, 100, 0.80, 0.80),
+        ("q1", "ninety", 1e-5, 60.0, 0.40, 90, 1, 90, 100, 1, 90, 100, 0.90, 0.90),
+    )
+
+    summary = summarize_hits(hits, THRESHOLDS)
+
+    assert summary.loc[0, "max_identity_all"] == pytest.approx(0.90)
+    assert summary.loc[0, "max_identity_qcov_0_5"] == pytest.approx(0.70)
+    assert summary.loc[0, "max_identity_qcov_0_7"] == pytest.approx(0.60)
+    assert summary.loc[0, "max_identity_qcov_0_8"] == pytest.approx(0.50)
+    assert summary.loc[0, "max_identity_qcov_0_9"] == pytest.approx(0.40)
+    assert summary.loc[0, "selected_target"] == "eighty"
+    assert summary.loc[0, "selected_qcov"] == pytest.approx(0.80)
+    assert summary.loc[0, "selected_tcov"] == pytest.approx(0.80)
+    assert summary.loc[0, "selected_alnlen"] == 80
+    assert summary.loc[0, "selected_bits"] == pytest.approx(70.0)
+
+
+def test_summarize_uses_deterministic_ties_for_primary_selected_hit() -> None:
+    hits = _hits(
+        ("q1", "zeta", 1e-8, 60.0, 0.45, 90, 1, 90, 100, 1, 90, 100, 0.90, 0.90),
+        ("q1", "alpha", 1e-10, 70.0, 0.45, 85, 1, 85, 100, 1, 85, 100, 0.85, 0.85),
+    )
+
+    summary = summarize_hits(hits, THRESHOLDS)
+
+    assert summary.loc[0, "selected_target"] == "zeta"
+
+
+@pytest.mark.parametrize(
+    ("uniref50_identity", "uniref90_identity", "expected"),
+    [
+        (0.31, None, False),
+        (None, 0.31, False),
+        (None, None, True),
+    ],
+)
+def test_classify_proxy_ood_requires_absence_in_both_databases(
+    uniref50_identity: Optional[float],
+    uniref90_identity: Optional[float],
+    expected: bool,
+) -> None:
+    labels = classify_proxy_ood(
+        {"status": "hit" if uniref50_identity is not None else "no_primary_hit", "max_identity_primary": uniref50_identity},
+        {"status": "hit" if uniref90_identity is not None else "no_primary_hit", "max_identity_primary": uniref90_identity},
+        identity_threshold=0.30,
+    )
+
+    assert labels.strict_proxy_ood is expected
+    assert labels.uniref50_status in {"hit", "no_primary_hit"}
+    assert labels.uniref90_status in {"hit", "no_primary_hit"}
+
+
+def test_classify_proxy_ood_ignores_short_high_identity_alignment() -> None:
+    labels = classify_proxy_ood(
+        {"status": "no_primary_hit", "max_identity_primary": None, "max_identity_all": 0.95},
+        {"status": "no_valid_hit", "max_identity_primary": None, "max_identity_all": None},
+        identity_threshold=0.30,
+    )
+
+    assert labels.strict_proxy_ood is True
+    assert labels.uniref50_max_identity_all == pytest.approx(0.95)
+
+
+def test_run_mmseqs_command_passes_arguments_without_shell_interpretation(
+    tmp_path: Path,
+) -> None:
+    executable = tmp_path / "fake-mmseqs"
+    argument_log = tmp_path / "argv.json"
+    executable.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        f"json.dump(sys.argv[1:], open({str(argument_log)!r}, 'w'))\n",
+        encoding="utf-8",
+    )
+    executable.chmod(0o755)
+    injected = f"x;touch {tmp_path / 'should-not-exist'}"
+
+    run_mmseqs_command(executable, ["createdb", injected, "query-db"])
+
+    assert json.loads(argument_log.read_text(encoding="utf-8")) == [
+        "createdb",
+        injected,
+        "query-db",
+    ]
+    assert not (tmp_path / "should-not-exist").exists()
+
+
+def test_batch_resume_requires_complete_manifest_and_verified_artifacts(
+    tmp_path: Path,
+) -> None:
+    converted = tmp_path / "batch.tsv"
+    summary = tmp_path / "summary.tsv"
+    manifest = tmp_path / "batch.json"
+    converted.write_text("converted\n", encoding="utf-8")
+    summary.write_text("summary\n", encoding="utf-8")
+
+    write_batch_manifest(
+        manifest,
+        database="uniref50",
+        batch_id="00001",
+        query_ids=["q1"],
+        converted_tsv=converted,
+        summary_tsv=summary,
+    )
+
+    assert batch_is_complete(manifest, "uniref50", "00001") is True
+    converted.write_text("partial", encoding="utf-8")
+    assert batch_is_complete(manifest, "uniref50", "00001") is False
+    manifest.write_text(
+        json.dumps({"status": "failed", "database": "uniref50", "batch_id": "00001"}),
+        encoding="utf-8",
+    )
+    assert batch_is_complete(manifest, "uniref50", "00001") is False
+
+
+def _fake_mmseqs(path: Path, log: Path, *, fail_convert: bool = False) -> None:
+    path.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, pathlib, sys\n"
+        f"log = pathlib.Path({str(log)!r})\n"
+        "calls = json.loads(log.read_text()) if log.exists() else []\n"
+        "calls.append(sys.argv[1:])\n"
+        "log.write_text(json.dumps(calls))\n"
+        "command = sys.argv[1]\n"
+        "if command == 'createdb': pathlib.Path(sys.argv[3]).write_text('db')\n"
+        "elif command == 'search':\n"
+        " pathlib.Path(sys.argv[4]).mkdir(parents=True, exist_ok=True)\n"
+        " pathlib.Path(sys.argv[3]).write_text('results')\n"
+        "elif command == 'convertalis':\n"
+        + (" sys.exit(9)\n" if fail_convert else " pathlib.Path(sys.argv[5]).write_text('q1\\tt1\\t1e-20\\t80\\t42.5\\t85\\t1\\t85\\t100\\t2\\t86\\t120\\t0.85\\t0.708333\\n')\n"),
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+
+
+def test_run_batch_persists_conversion_and_summary_then_reclaims_only_temp(
+    tmp_path: Path,
+) -> None:
+    from esmfold_experiment.mmseqs import run_query_batch
+
+    executable = tmp_path / "mmseqs"
+    log = tmp_path / "calls.json"
+    _fake_mmseqs(executable, log)
+    target_db = tmp_path / "target-db"
+    target_db.write_text("db", encoding="utf-8")
+    cohort = pd.DataFrame([{"protein_id": "q1", "sequence": "ACDEFGHIK"}])
+
+    result = run_query_batch(
+        executable=executable,
+        database="uniref50",
+        batch_id="00000",
+        cohort=cohort,
+        target_db=target_db,
+        work_root=tmp_path / "work",
+        manifests_root=tmp_path / "manifests",
+        thresholds=THRESHOLDS,
+        threads=2,
+        resume=False,
+        reclaim_temp=True,
+    )
+
+    assert result.skipped is False
+    assert result.converted_tsv.is_file()
+    assert result.summary_tsv.is_file()
+    assert result.manifest.is_file()
+    assert not result.temp_directory.exists()
+    summary = pd.read_csv(result.summary_tsv, sep="\t")
+    assert summary.loc[0, "query"] == "q1"
+    assert summary.loc[0, "max_identity_all"] == pytest.approx(0.425)
+    calls = json.loads(log.read_text(encoding="utf-8"))
+    assert [call[0] for call in calls] == ["createdb", "search", "convertalis"]
+    assert calls[2][-2:] == ["--format-output", ",".join(MMSEQS_COLUMNS)]
+    assert "createindex" not in [call[0] for call in calls]
+
+
+def test_run_batch_resume_skips_only_verified_complete_transaction(tmp_path: Path) -> None:
+    from esmfold_experiment.mmseqs import run_query_batch
+
+    executable = tmp_path / "mmseqs"
+    log = tmp_path / "calls.json"
+    _fake_mmseqs(executable, log)
+    target_db = tmp_path / "target-db"
+    target_db.write_text("db", encoding="utf-8")
+    cohort = pd.DataFrame([{"protein_id": "q1", "sequence": "ACDEFGHIK"}])
+    arguments = dict(
+        executable=executable,
+        database="uniref50",
+        batch_id="00000",
+        cohort=cohort,
+        target_db=target_db,
+        work_root=tmp_path / "work",
+        manifests_root=tmp_path / "manifests",
+        thresholds=THRESHOLDS,
+        threads=1,
+        reclaim_temp=True,
+    )
+    run_query_batch(resume=False, **arguments)
+    calls_before = json.loads(log.read_text(encoding="utf-8"))
+
+    result = run_query_batch(resume=True, **arguments)
+
+    assert result.skipped is True
+    assert json.loads(log.read_text(encoding="utf-8")) == calls_before
+
+
+def test_run_batch_keeps_configured_temp_when_conversion_fails(tmp_path: Path) -> None:
+    from esmfold_experiment.mmseqs import run_query_batch
+
+    executable = tmp_path / "mmseqs"
+    _fake_mmseqs(executable, tmp_path / "calls.json", fail_convert=True)
+    target_db = tmp_path / "target-db"
+    target_db.write_text("db", encoding="utf-8")
+
+    with pytest.raises(subprocess.CalledProcessError):
+        run_query_batch(
+            executable=executable,
+            database="uniref90",
+            batch_id="00003",
+            cohort=pd.DataFrame([{"protein_id": "q1", "sequence": "ACD"}]),
+            target_db=target_db,
+            work_root=tmp_path / "work",
+            manifests_root=tmp_path / "manifests",
+            thresholds=THRESHOLDS,
+            threads=1,
+            resume=False,
+            reclaim_temp=True,
+        )
+
+    assert (tmp_path / "work" / "mmseqs" / "uniref90" / "batches" / "00003" / "tmp").is_dir()
+    assert not (tmp_path / "manifests" / "mmseqs" / "uniref90" / "00003.json").exists()
+
+
+def test_run_uniref_searches_completes_uniref50_before_uniref90(tmp_path: Path) -> None:
+    from esmfold_experiment.mmseqs import run_uniref_searches
+
+    executable = tmp_path / "mmseqs"
+    log = tmp_path / "calls.json"
+    _fake_mmseqs(executable, log)
+    fasta50 = tmp_path / "uniref50.fasta"
+    fasta90 = tmp_path / "uniref90.fasta"
+    fasta50.write_text(">t50\nACDEFGHIK\n", encoding="utf-8")
+    fasta90.write_text(">t90\nACDEFGHIK\n", encoding="utf-8")
+    cohort = pd.DataFrame([
+        {"protein_id": "q1", "sequence": "ACDEFGHIK"},
+        {"protein_id": "q2", "sequence": "ACDEFGHIL"},
+        {"protein_id": "q3", "sequence": "ACDEFGHIM"},
+    ])
+
+    results = run_uniref_searches(
+        executable=executable,
+        cohort=cohort,
+        uniref50_fasta=fasta50,
+        uniref90_fasta=fasta90,
+        work_root=tmp_path / "work",
+        manifests_root=tmp_path / "manifests",
+        thresholds=THRESHOLDS,
+        batch_size=2,
+        threads=1,
+        resume=False,
+        reclaim_temp=True,
+    )
+
+    assert [result.database for result in results] == [
+        "uniref50", "uniref50", "uniref90", "uniref90"
+    ]
+    calls = json.loads(log.read_text(encoding="utf-8"))
+    assert "createindex" not in [call[0] for call in calls]
+    uniref50_last = max(
+        index for index, call in enumerate(calls) if "uniref50" in " ".join(call)
+    )
+    uniref90_first = min(
+        index for index, call in enumerate(calls) if "uniref90" in " ".join(call)
+    )
+    assert uniref50_last < uniref90_first
+
+
+def test_run_mmseqs_cli_uses_typed_config_and_writes_final_table(tmp_path: Path) -> None:
+    project = Path(__file__).parents[1]
+    executable = tmp_path / "mmseqs"
+    _fake_mmseqs(executable, tmp_path / "calls.json")
+    raw = tmp_path / "data" / "raw" / "uniref"
+    raw.mkdir(parents=True)
+    (raw / "uniref50.fasta").write_text(">t50\nACDEFGHIK\n", encoding="utf-8")
+    (raw / "uniref90.fasta").write_text(">t90\nACDEFGHIK\n", encoding="utf-8")
+    proteins = tmp_path / "proteins.tsv"
+    pd.DataFrame([{"protein_id": "q1", "sequence": "ACDEFGHIK"}]).to_csv(
+        proteins, sep="\t", index=False
+    )
+    config = tmp_path / "experiment.yaml"
+    config.write_text(f"""
+paths:
+  data_root: {tmp_path / 'data'}
+  results_root: {tmp_path / 'results'}
+  manifests_root: {tmp_path / 'manifests'}
+thresholds:
+  identity: 0.30
+  query_coverage: 0.80
+  e_value: 1.0
+  contact_distance_angstrom: 8.0
+  long_range_separation: 24
+runtime:
+  minimum_free_gib: 8.0
+dca:
+  pseudocount: 0.5
+  minimum_neff: 32
+  bootstrap_replicates: 20
+mmseqs:
+  binary: {executable}
+  batch_size: 1
+  threads: 1
+  reclaim_temp: true
+""", encoding="utf-8")
+
+    result = subprocess.run(
+        [sys.executable, "scripts/run_mmseqs.py", "--config", str(config), "--proteins", str(proteins)],
+        cwd=project,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    final = tmp_path / "results" / "final" / "mmseqs_similarity.tsv"
+    assert final.is_file()
+    table = pd.read_csv(final, sep="\t")
+    assert not bool(table.loc[0, "strict_proxy_ood"])

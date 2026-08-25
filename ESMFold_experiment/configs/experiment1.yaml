@@ -17,3 +17,9 @@ dca:
   pseudocount: 0.5
   minimum_neff: 32
   bootstrap_replicates: 20
+
+mmseqs:
+  binary: ../.tools/mmseqs-18-8cc5c/mmseqs/bin/mmseqs
+  batch_size: 128
+  threads: 8
+  reclaim_temp: true

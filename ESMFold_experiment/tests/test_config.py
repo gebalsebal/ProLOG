@@ -135,6 +135,10 @@ def test_primary_config_uses_fractional_scientific_defaults() -> None:
     assert config.dca.pseudocount == 0.5
     assert config.dca.minimum_neff == 32.0
     assert config.dca.bootstrap_replicates == 20
+    assert config.mmseqs.binary == (config_path.parent / ".." / ".tools" / "mmseqs-18-8cc5c" / "mmseqs" / "bin" / "mmseqs").resolve()
+    assert config.mmseqs.batch_size == 128
+    assert config.mmseqs.threads == 8
+    assert config.mmseqs.reclaim_temp is True
 
 
 def test_generated_results_are_ignored_but_compact_final_outputs_are_trackable() -> None:

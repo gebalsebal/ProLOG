@@ -1,0 +1,536 @@
+"""MMseqs2 parsing, summarization, and resumable batch helpers."""
+
+import hashlib
+import json
+import math
+import os
+import shutil
+import subprocess
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterable, Mapping, Optional, Sequence, Tuple
+
+import pandas as pd
+
+from esmfold_experiment.io import atomic_write_json, atomic_write_tsv
+
+MMSEQS_COLUMNS: Tuple[str, ...] = (
+    "query", "target", "evalue", "bits", "pident", "alnlen",
+    "qstart", "qend", "qlen", "tstart", "tend", "tlen", "qcov", "tcov",
+)
+_FLOAT_COLUMNS = ("evalue", "bits", "pident", "qcov", "tcov")
+_INTEGER_COLUMNS = ("alnlen", "qstart", "qend", "qlen", "tstart", "tend", "tlen")
+
+
+@dataclass(frozen=True)
+class SimilarityThresholds:
+    """Fractional similarity boundaries used at the Python API."""
+
+    identity: float = 0.30
+    primary_coverage: float = 0.80
+    coverage_thresholds: Tuple[float, ...] = (0.50, 0.70, 0.80, 0.90)
+    evalue: float = 1.0
+
+    def __post_init__(self) -> None:
+        fractions = (self.identity, self.primary_coverage) + tuple(self.coverage_thresholds)
+        if any(not math.isfinite(value) or value < 0.0 or value > 1.0 for value in fractions):
+            raise ValueError("identity and coverage thresholds must be fractions in [0, 1]")
+        if not math.isfinite(self.evalue) or self.evalue <= 0.0:
+            raise ValueError("evalue must be finite and greater than zero")
+
+
+@dataclass(frozen=True)
+class OodLabels:
+    strict_proxy_ood: bool
+    uniref50_status: str
+    uniref90_status: str
+    uniref50_max_identity_primary: Optional[float]
+    uniref90_max_identity_primary: Optional[float]
+    uniref50_max_identity_all: Optional[float]
+    uniref90_max_identity_all: Optional[float]
+
+
+def parse_mmseqs_tsv(path: Path) -> pd.DataFrame:
+    """Parse converted MMseqs output and normalize percent identity once."""
+
+    source = Path(path)
+    if not source.exists() or source.stat().st_size == 0:
+        frame = pd.DataFrame(columns=MMSEQS_COLUMNS)
+    else:
+        frame = pd.read_csv(source, sep="\t", names=MMSEQS_COLUMNS, header=None)
+    for column in _FLOAT_COLUMNS:
+        frame[column] = pd.to_numeric(frame[column], errors="raise").astype(float)
+    for column in _INTEGER_COLUMNS:
+        frame[column] = pd.to_numeric(frame[column], errors="raise").astype("int64")
+    frame["query"] = frame["query"].astype(object)
+    frame["target"] = frame["target"].astype(object)
+    frame["pident"] = frame["pident"] / 100.0
+    if not frame.empty:
+        if not frame["pident"].between(0.0, 1.0).all():
+            raise ValueError("MMseqs pident must be a percentage in [0, 100]")
+        for coverage in ("qcov", "tcov"):
+            if not frame[coverage].between(0.0, 1.0).all():
+                raise ValueError(f"MMseqs {coverage} must be a fraction in [0, 1]")
+    return frame
+
+
+def _coverage_column(threshold: float) -> str:
+    return f"max_identity_qcov_{threshold:.1f}".replace(".", "_")
+
+
+def _none_if_missing(value: Any) -> Optional[float]:
+    if value is None or pd.isna(value):
+        return None
+    return float(value)
+
+
+def summarize_hits(
+    hits: pd.DataFrame,
+    thresholds: SimilarityThresholds,
+    query_ids: Optional[Sequence[str]] = None,
+) -> pd.DataFrame:
+    """Summarize valid hits per query with deterministic representative hits."""
+
+    missing = set(MMSEQS_COLUMNS).difference(hits.columns)
+    if missing:
+        raise ValueError(f"missing MMseqs columns: {', '.join(sorted(missing))}")
+    queries = list(dict.fromkeys(
+        str(value) for value in (query_ids if query_ids is not None else hits["query"].tolist())
+    ))
+    valid = hits.loc[hits["evalue"] < thresholds.evalue].copy()
+    if not valid.empty:
+        if not valid["pident"].between(0.0, 1.0).all():
+            raise ValueError("pident must be a fraction in [0, 1] at the Python boundary")
+        valid = valid.sort_values(
+            ["query", "target", "pident", "qcov", "tcov", "alnlen", "evalue", "bits"],
+            ascending=[True, True, False, False, False, False, True, False],
+            kind="stable",
+        ).drop_duplicates(["query", "target"], keep="first")
+
+    rows = []
+    for query in queries:
+        query_hits = valid.loc[valid["query"].astype(str) == query]
+        row = {
+            "query": query,
+            "hit_count": int(len(query_hits)),
+            "max_identity_all": float(query_hits["pident"].max()) if not query_hits.empty else None,
+        }
+        for coverage in thresholds.coverage_thresholds:
+            qualified = query_hits.loc[query_hits["qcov"] >= coverage]
+            row[_coverage_column(coverage)] = (
+                float(qualified["pident"].max()) if not qualified.empty else None
+            )
+        primary = query_hits.loc[query_hits["qcov"] >= thresholds.primary_coverage]
+        if primary.empty:
+            row.update({
+                "status": "no_valid_hit" if query_hits.empty else "no_primary_hit",
+                "max_identity_primary": None,
+                "selected_target": None,
+                "selected_identity": None,
+                "selected_qcov": None,
+                "selected_tcov": None,
+                "selected_alnlen": None,
+                "selected_evalue": None,
+                "selected_bits": None,
+            })
+        else:
+            selected = primary.sort_values(
+                ["pident", "qcov", "tcov", "alnlen", "evalue", "bits", "target"],
+                ascending=[False, False, False, False, True, False, True],
+                kind="stable",
+            ).iloc[0]
+            row.update({
+                "status": "hit",
+                "max_identity_primary": float(primary["pident"].max()),
+                "selected_target": str(selected["target"]),
+                "selected_identity": float(selected["pident"]),
+                "selected_qcov": float(selected["qcov"]),
+                "selected_tcov": float(selected["tcov"]),
+                "selected_alnlen": int(selected["alnlen"]),
+                "selected_evalue": float(selected["evalue"]),
+                "selected_bits": float(selected["bits"]),
+            })
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def _summary_value(summary: Any, key: str, default: Any = None) -> Any:
+    if isinstance(summary, Mapping):
+        return summary.get(key, default)
+    return getattr(summary, key, default)
+
+
+def classify_proxy_ood(
+    uniref50: Any,
+    uniref90: Any,
+    *,
+    identity_threshold: float = 0.30,
+) -> OodLabels:
+    """Classify strict proxy OOD while retaining per-database evidence."""
+
+    identity50 = _none_if_missing(_summary_value(uniref50, "max_identity_primary"))
+    identity90 = _none_if_missing(_summary_value(uniref90, "max_identity_primary"))
+    has_match50 = identity50 is not None and identity50 >= identity_threshold
+    has_match90 = identity90 is not None and identity90 >= identity_threshold
+    return OodLabels(
+        strict_proxy_ood=not has_match50 and not has_match90,
+        uniref50_status=str(_summary_value(uniref50, "status", "unknown")),
+        uniref90_status=str(_summary_value(uniref90, "status", "unknown")),
+        uniref50_max_identity_primary=identity50,
+        uniref90_max_identity_primary=identity90,
+        uniref50_max_identity_all=_none_if_missing(_summary_value(uniref50, "max_identity_all")),
+        uniref90_max_identity_all=_none_if_missing(_summary_value(uniref90, "max_identity_all")),
+    )
+
+
+def run_mmseqs_command(
+    executable: Path, arguments: Sequence[str]
+) -> subprocess.CompletedProcess[str]:
+    """Run MMseqs with an argv vector; shell parsing is never involved."""
+
+    return subprocess.run(
+        [str(Path(executable)), *(str(argument) for argument in arguments)],
+        check=True,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def write_batch_manifest(
+    path: Path,
+    *,
+    database: str,
+    batch_id: str,
+    query_ids: Iterable[str],
+    converted_tsv: Path,
+    summary_tsv: Path,
+) -> None:
+    """Atomically commit a completed batch transaction manifest."""
+
+    converted = Path(converted_tsv).resolve()
+    summary = Path(summary_tsv).resolve()
+    if not converted.is_file() or not summary.is_file():
+        raise FileNotFoundError("batch artifacts must exist before manifest commit")
+    atomic_write_json({
+        "schema_version": 1,
+        "status": "complete",
+        "database": database,
+        "batch_id": batch_id,
+        "query_ids": list(query_ids),
+        "artifacts": {
+            "converted_tsv": {"path": str(converted), "sha256": _sha256(converted)},
+            "summary_tsv": {"path": str(summary), "sha256": _sha256(summary)},
+        },
+    }, path)
+
+
+def batch_is_complete(path: Path, database: str, batch_id: str) -> bool:
+    """Return true only for a complete manifest whose artifacts still verify."""
+
+    manifest = Path(path)
+    try:
+        payload = json.loads(manifest.read_text(encoding="utf-8"))
+        if (
+            payload.get("status") != "complete"
+            or payload.get("database") != database
+            or payload.get("batch_id") != batch_id
+        ):
+            return False
+        artifacts = payload["artifacts"]
+        for name in ("converted_tsv", "summary_tsv"):
+            artifact = artifacts[name]
+            artifact_path = Path(artifact["path"])
+            if not artifact_path.is_file() or _sha256(artifact_path) != artifact["sha256"]:
+                return False
+        return True
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+        return False
+
+
+@dataclass(frozen=True)
+class BatchResult:
+    database: str
+    batch_id: str
+    converted_tsv: Path
+    summary_tsv: Path
+    manifest: Path
+    temp_directory: Path
+    skipped: bool
+
+
+def _atomic_write_fasta(cohort: pd.DataFrame, destination: Path) -> None:
+    required = {"protein_id", "sequence"}
+    if not required.issubset(cohort.columns):
+        raise ValueError("cohort must contain protein_id and sequence columns")
+    identifiers = cohort["protein_id"].astype(str)
+    if identifiers.empty or identifiers.duplicated().any():
+        raise ValueError("batch protein IDs must be non-empty and unique")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        descriptor, name = tempfile.mkstemp(
+            dir=destination.parent, prefix=f".{destination.name}.", suffix=".tmp"
+        )
+        temporary = Path(name)
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
+            for record in cohort.itertuples(index=False):
+                protein_id = str(record.protein_id)
+                sequence = str(record.sequence)
+                if not protein_id or any(character.isspace() for character in protein_id):
+                    raise ValueError("protein IDs must be non-empty and contain no whitespace")
+                if not sequence or any(character.isspace() for character in sequence):
+                    raise ValueError("sequences must be non-empty and contain no whitespace")
+                handle.write(f">{protein_id}\n{sequence}\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, destination)
+        temporary = None
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def run_query_batch(
+    *,
+    executable: Path,
+    database: str,
+    batch_id: str,
+    cohort: pd.DataFrame,
+    target_db: Path,
+    work_root: Path,
+    manifests_root: Path,
+    thresholds: SimilarityThresholds,
+    threads: int,
+    resume: bool,
+    reclaim_temp: bool,
+) -> BatchResult:
+    """Run one atomic MMseqs query-batch transaction."""
+
+    if threads <= 0:
+        raise ValueError("threads must be greater than zero")
+    batch_directory = Path(work_root) / "mmseqs" / database / "batches" / batch_id
+    temp_directory = batch_directory / "tmp"
+    converted_tsv = Path(work_root) / "mmseqs" / database / "converted" / f"{batch_id}.tsv"
+    summary_tsv = Path(work_root) / "mmseqs" / database / "summaries" / f"{batch_id}.tsv"
+    manifest = Path(manifests_root) / "mmseqs" / database / f"{batch_id}.json"
+    result = BatchResult(
+        database=database,
+        batch_id=batch_id,
+        converted_tsv=converted_tsv,
+        summary_tsv=summary_tsv,
+        manifest=manifest,
+        temp_directory=temp_directory,
+        skipped=False,
+    )
+    if resume and batch_is_complete(manifest, database, batch_id):
+        return BatchResult(**{**result.__dict__, "skipped": True})
+
+    query_ids = cohort["protein_id"].astype(str).tolist()
+    query_fasta = batch_directory / "queries.fasta"
+    query_db = batch_directory / "query-db"
+    result_db = batch_directory / "result-db"
+    _atomic_write_fasta(cohort, query_fasta)
+    temp_directory.mkdir(parents=True, exist_ok=True)
+    converted_tsv.parent.mkdir(parents=True, exist_ok=True)
+    summary_tsv.parent.mkdir(parents=True, exist_ok=True)
+
+    run_mmseqs_command(executable, ["createdb", str(query_fasta), str(query_db)])
+    run_mmseqs_command(
+        executable,
+        [
+            "search", str(query_db), str(target_db), str(result_db),
+            str(temp_directory), "--threads", str(threads),
+        ],
+    )
+    run_mmseqs_command(
+        executable,
+        [
+            "convertalis", str(query_db), str(target_db), str(result_db),
+            str(converted_tsv), "--format-output", ",".join(MMSEQS_COLUMNS),
+        ],
+    )
+    if not converted_tsv.is_file():
+        raise RuntimeError("MMseqs conversion did not create the requested TSV")
+    hits = parse_mmseqs_tsv(converted_tsv)
+    summary = summarize_hits(hits, thresholds, query_ids=query_ids)
+    atomic_write_tsv(summary, summary_tsv)
+    write_batch_manifest(
+        manifest,
+        database=database,
+        batch_id=batch_id,
+        query_ids=query_ids,
+        converted_tsv=converted_tsv,
+        summary_tsv=summary_tsv,
+    )
+    if reclaim_temp:
+        shutil.rmtree(temp_directory)
+    return result
+
+
+def _database_is_complete(manifest: Path, source_fasta: Path) -> Optional[Path]:
+    try:
+        payload = json.loads(manifest.read_text(encoding="utf-8"))
+        source_stat = source_fasta.stat()
+        target = Path(payload["target_db"])
+        target_stat = target.stat()
+        if (
+            payload.get("status") == "complete"
+            and payload.get("source_fasta") == str(source_fasta.resolve())
+            and payload.get("source_size") == source_stat.st_size
+            and payload.get("source_mtime_ns") == source_stat.st_mtime_ns
+            and payload.get("target_size") == target_stat.st_size
+            and payload.get("target_mtime_ns") == target_stat.st_mtime_ns
+        ):
+            return target
+    except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+        pass
+    return None
+
+
+def ensure_target_database(
+    *,
+    executable: Path,
+    database: str,
+    source_fasta: Path,
+    work_root: Path,
+    manifests_root: Path,
+    resume: bool,
+) -> Path:
+    """Create a target database without a persistent prefilter index."""
+
+    source = Path(source_fasta).resolve()
+    if not source.is_file():
+        raise FileNotFoundError(source)
+    manifest = Path(manifests_root) / "mmseqs" / database / "database.json"
+    if resume:
+        completed = _database_is_complete(manifest, source)
+        if completed is not None:
+            return completed
+
+    database_parent = Path(work_root) / "mmseqs" / database / "database"
+    database_parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(dir=database_parent, prefix=".build-"))
+    staging_prefix = staging / "target-db"
+    try:
+        run_mmseqs_command(executable, ["createdb", str(source), str(staging_prefix)])
+        if not staging_prefix.is_file():
+            raise RuntimeError("MMseqs createdb did not create the database prefix")
+        final_directory = staging.with_name(staging.name.removeprefix(".") + "-complete")
+        os.replace(staging, final_directory)
+        target = final_directory / "target-db"
+        source_stat = source.stat()
+        target_stat = target.stat()
+        atomic_write_json({
+            "schema_version": 1,
+            "status": "complete",
+            "database": database,
+            "source_fasta": str(source),
+            "source_size": source_stat.st_size,
+            "source_mtime_ns": source_stat.st_mtime_ns,
+            "target_db": str(target.resolve()),
+            "target_size": target_stat.st_size,
+            "target_mtime_ns": target_stat.st_mtime_ns,
+            "persistent_prefilter_index": False,
+        }, manifest)
+        return target
+    except Exception:
+        # Preserve the explicitly named .build directory for failed-run diagnosis.
+        raise
+
+
+def _write_database_summary(results: Sequence[BatchResult], destination: Path) -> pd.DataFrame:
+    frames = [pd.read_csv(result.summary_tsv, sep="\t") for result in results]
+    combined = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    atomic_write_tsv(combined, destination)
+    return combined
+
+
+def _write_ood_summary(
+    summary50: pd.DataFrame,
+    summary90: pd.DataFrame,
+    identity_threshold: float,
+    destination: Path,
+) -> None:
+    left = summary50.add_prefix("uniref50_").rename(columns={"uniref50_query": "query"})
+    right = summary90.add_prefix("uniref90_").rename(columns={"uniref90_query": "query"})
+    combined = left.merge(right, on="query", how="outer", validate="one_to_one")
+    hit50 = combined["uniref50_max_identity_primary"].ge(identity_threshold).fillna(False)
+    hit90 = combined["uniref90_max_identity_primary"].ge(identity_threshold).fillna(False)
+    combined["strict_proxy_ood"] = ~(hit50 | hit90)
+    atomic_write_tsv(combined, destination)
+
+
+def run_uniref_searches(
+    *,
+    executable: Path,
+    cohort: pd.DataFrame,
+    uniref50_fasta: Path,
+    uniref90_fasta: Path,
+    work_root: Path,
+    manifests_root: Path,
+    thresholds: SimilarityThresholds,
+    batch_size: int,
+    threads: int,
+    resume: bool,
+    reclaim_temp: bool,
+    final_summary_path: Optional[Path] = None,
+) -> Sequence[BatchResult]:
+    """Run all UniRef50 batches, then all UniRef90 batches, sequentially."""
+
+    if batch_size <= 0:
+        raise ValueError("batch_size must be greater than zero")
+    all_results = []
+    database_summaries = {}
+    for database, source_fasta in (
+        ("uniref50", uniref50_fasta),
+        ("uniref90", uniref90_fasta),
+    ):
+        target_db = ensure_target_database(
+            executable=executable,
+            database=database,
+            source_fasta=source_fasta,
+            work_root=work_root,
+            manifests_root=manifests_root,
+            resume=resume,
+        )
+        database_results = []
+        for start in range(0, len(cohort), batch_size):
+            batch_id = f"{start // batch_size:05d}"
+            batch = cohort.iloc[start : start + batch_size].copy()
+            result = run_query_batch(
+                executable=executable,
+                database=database,
+                batch_id=batch_id,
+                cohort=batch,
+                target_db=target_db,
+                work_root=work_root,
+                manifests_root=manifests_root,
+                thresholds=thresholds,
+                threads=threads,
+                resume=resume,
+                reclaim_temp=reclaim_temp,
+            )
+            database_results.append(result)
+            all_results.append(result)
+        summary_path = Path(work_root) / "mmseqs" / database / "summary.tsv"
+        database_summaries[database] = _write_database_summary(
+            database_results, summary_path
+        )
+    output = final_summary_path or (Path(work_root) / "mmseqs" / "proxy_ood.tsv")
+    _write_ood_summary(
+        database_summaries["uniref50"],
+        database_summaries["uniref90"],
+        thresholds.identity,
+        output,
+    )
+    return all_results

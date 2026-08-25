@@ -1,0 +1,9 @@
+{
+  "name": "MMseqs2",
+  "release": "18-8cc5c",
+  "version": "8cc5ce367b5638c4306c2d7cfc652dd099a4643f",
+  "platform": "linux-avx2",
+  "url": "https://github.com/soedinglab/MMseqs2/releases/download/18-8cc5c/mmseqs-linux-avx2.tar.gz",
+  "archive_sha256": "bd9b0234da5949ad528d5b5f9ea4cda9c1e23dce14b46c0791d4d919a76e61ce",
+  "binary": "../.tools/mmseqs-18-8cc5c/mmseqs/bin/mmseqs"
+}
