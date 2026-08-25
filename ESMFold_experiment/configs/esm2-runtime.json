@@ -1,0 +1,57 @@
+{
+  "schema_version": "esm2-runtime-v1",
+  "created_utc": "2026-08-26",
+  "environment": {
+    "path": ".venv-esm2",
+    "python": "3.11.15",
+    "uv": "0.11.15",
+    "setup_command": "ESMFold_experiment/scripts/setup_esm2_runtime.sh"
+  },
+  "packages": [
+    {
+      "name": "torch",
+      "version": "2.7.1+cu128",
+      "index": "https://download.pytorch.org/whl/cu128",
+      "artifact_url": "https://download-r2.pytorch.org/whl/cu128/torch-2.7.1%2Bcu128-cp311-cp311-manylinux_2_28_x86_64.whl",
+      "sha256": "c301dc280458afd95450af794924c98fe07522dd148ff384739b810e3e3179f2"
+    },
+    {
+      "name": "fair-esm",
+      "version": "2.0.0",
+      "index": "https://pypi.org/simple",
+      "artifact_url": "https://files.pythonhosted.org/packages/79/26/1cc82571f507b9dae3b36d4242764edc6e4ae9f3f81f44a6382c15fad565/fair_esm-2.0.0-py3-none-any.whl",
+      "sha256": "7dcb58828a401155d1457d071a03800bd1a50331ddf24ac79ad1dd0f2ea682a2"
+    }
+  ],
+  "model_cache": "/home/nas/ESMFold_experiment/models",
+  "models": [
+    {
+      "model_name": "esm2_t30_150M_UR50D",
+      "checkpoint_url": "https://dl.fbaipublicfiles.com/fair-esm/models/esm2_t30_150M_UR50D.pt",
+      "checkpoint_sha256": "881c7176cf198ef8dec26a3c375d40eb58d0c33df95c22562ca6cc6d3f812c62",
+      "contact_head_url": "https://dl.fbaipublicfiles.com/fair-esm/regression/esm2_t30_150M_UR50D-contact-regression.pt",
+      "contact_head_sha256": "6a604b96722ed052eef8a094ad90b275ba2e987d406315dbed0bdc6b3c4238a7",
+      "checkpoint_max_positions": 1024,
+      "checkpoint_tokens_per_sample": 1024
+    },
+    {
+      "model_name": "esm2_t33_650M_UR50D",
+      "report_alias": "700M-class",
+      "checkpoint_url": "https://dl.fbaipublicfiles.com/fair-esm/models/esm2_t33_650M_UR50D.pt",
+      "checkpoint_sha256": "ea9d0522b335a8778dea6535a65301f10208dece28cd5865482b0b1fc446168c",
+      "contact_head_url": "https://dl.fbaipublicfiles.com/fair-esm/regression/esm2_t33_650M_UR50D-contact-regression.pt",
+      "contact_head_sha256": "8ffe6edbd4173dc8d45c2cd5cb27d43aad77ec26b4c768200c58ae1f96693575",
+      "checkpoint_max_positions": 1024,
+      "checkpoint_tokens_per_sample": 1024
+    }
+  ],
+  "verified_host": {
+    "driver": "590.44.01",
+    "device": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "device_count": 2,
+    "compute_capability": "sm_120",
+    "torch_cuda_available": true,
+    "torch_cuda_runtime": "12.8",
+    "cuda_tensor_probe": 140.0
+  }
+}

@@ -48,12 +48,23 @@ class MMseqsConfig:
 
 
 @dataclass(frozen=True)
+class Esm2Config:
+    model_cache: Path
+    models: tuple[str, ...]
+    position_batch_size: int
+    minimum_position_batch_size: int
+    ppl_oom_retry_limit: int
+    seed: int
+
+
+@dataclass(frozen=True)
 class ExperimentConfig:
     paths: PathsConfig
     thresholds: ThresholdsConfig
     runtime: RuntimeConfig
     dca: DCAConfig
     mmseqs: MMseqsConfig
+    esm2: Esm2Config
 
 
 def _mapping(value: Any, field: str) -> Mapping[str, Any]:
@@ -135,6 +146,28 @@ def load_config(path: Path) -> ExperimentConfig:
         "threads": 8,
         "reclaim_temp": True,
     }), "mmseqs")
+    esm2 = _mapping(document.get("esm2", {
+        "model_cache": "/home/nas/ESMFold_experiment/models",
+        "models": ["esm2_t30_150M_UR50D", "esm2_t33_650M_UR50D"],
+        "position_batch_size": 32,
+        "minimum_position_batch_size": 1,
+        "ppl_oom_retry_limit": 5,
+        "seed": 17,
+    }), "esm2")
+    model_names = esm2.get("models")
+    expected_models = ("esm2_t30_150M_UR50D", "esm2_t33_650M_UR50D")
+    if not isinstance(model_names, list) or tuple(model_names) != expected_models:
+        raise ValueError(f"esm2.models must equal {list(expected_models)}")
+    minimum_position_batch_size = _positive_integer(esm2, "minimum_position_batch_size")
+    position_batch_size = _positive_integer(esm2, "position_batch_size")
+    if minimum_position_batch_size > position_batch_size:
+        raise ValueError("minimum_position_batch_size cannot exceed position_batch_size")
+    ppl_oom_retry_limit = _integer(esm2, "ppl_oom_retry_limit")
+    if ppl_oom_retry_limit < 0:
+        raise ValueError("ppl_oom_retry_limit must be non-negative")
+    seed = _integer(esm2, "seed")
+    if seed < 0:
+        raise ValueError("seed must be non-negative")
     minimum_free_gib = _number(runtime, "minimum_free_gib")
     if minimum_free_gib < MINIMUM_FREE_GIB:
         raise ValueError(f"minimum_free_gib must be at least {MINIMUM_FREE_GIB:g} GiB")
@@ -163,5 +196,13 @@ def load_config(path: Path) -> ExperimentConfig:
             batch_size=_positive_integer(mmseqs, "batch_size"),
             threads=_positive_integer(mmseqs, "threads"),
             reclaim_temp=_boolean(mmseqs, "reclaim_temp"),
+        ),
+        esm2=Esm2Config(
+            model_cache=_resolve_path(config_path.parent, esm2.get("model_cache"), "model_cache"),
+            models=expected_models,
+            position_batch_size=position_batch_size,
+            minimum_position_batch_size=minimum_position_batch_size,
+            ppl_oom_retry_limit=ppl_oom_retry_limit,
+            seed=seed,
         ),
     )

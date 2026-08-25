@@ -15,3 +15,5 @@ results/*
 !results/fixtures/**
 
 .tools/
+
+.venv-esm2/

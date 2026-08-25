@@ -13,6 +13,16 @@ thresholds:
 runtime:
   minimum_free_gib: 8.0
 
+esm2:
+  model_cache: /home/nas/ESMFold_experiment/models
+  models:
+    - esm2_t30_150M_UR50D
+    - esm2_t33_650M_UR50D
+  position_batch_size: 32
+  minimum_position_batch_size: 1
+  ppl_oom_retry_limit: 5
+  seed: 17
+
 dca:
   pseudocount: 0.5
   minimum_neff: 32
