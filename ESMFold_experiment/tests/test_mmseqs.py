@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -456,6 +457,8 @@ def _metadata_fake_mmseqs(
         " db = pathlib.Path(sys.argv[3])\n"
         " if db.exists(): sys.exit(12)\n"
         " db.write_text('db')\n"
+        " for suffix, payload in [('.dbtype', 'type'), ('.index', 'index'), ('.lookup', 'lookup'), ('_h', 'headers'), ('_h.dbtype', 'type'), ('_h.index', 'index')]:\n"
+        "  pathlib.Path(str(db) + suffix).write_text(payload)\n"
         "elif command == 'search':\n"
         " pathlib.Path(sys.argv[5]).mkdir(parents=True, exist_ok=True)\n"
         " pathlib.Path(sys.argv[4]).write_text('results')\n"
@@ -554,3 +557,133 @@ def test_resume_reruns_when_scientific_or_command_provenance_changes(
 def test_similarity_thresholds_requires_scientific_evalue_boundary_one() -> None:
     with pytest.raises(ValueError, match="exactly 1.0"):
         SimilarityThresholds(evalue=0.5)
+
+
+def _run_top_level(
+    tmp_path: Path,
+    executable: Path,
+    fasta50: Path,
+    fasta90: Path,
+    *,
+    resume: bool,
+):
+    from esmfold_experiment.mmseqs import run_uniref_searches
+
+    return run_uniref_searches(
+        executable=executable,
+        cohort=pd.DataFrame([{"protein_id": "q1", "sequence": "ACDEFGHIK"}]),
+        uniref50_fasta=fasta50,
+        uniref90_fasta=fasta90,
+        work_root=tmp_path / "work",
+        manifests_root=tmp_path / "manifests",
+        thresholds=THRESHOLDS,
+        batch_size=1,
+        threads=1,
+        resume=resume,
+        reclaim_temp=True,
+    )
+
+
+def _replace_preserving_metadata(path: Path, payload: bytes) -> None:
+    previous = path.stat()
+    assert len(payload) == previous.st_size
+    path.write_bytes(payload)
+    os.utime(path, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+
+
+@pytest.mark.parametrize("mutation", ["source", "database_artifact"])
+def test_top_level_resume_rebuilds_after_same_metadata_content_change(
+    tmp_path: Path, mutation: str
+) -> None:
+    executable = tmp_path / "mmseqs"
+    _metadata_fake_mmseqs(executable, tmp_path / "calls.json")
+    fasta50 = tmp_path / "uniref50.fasta"
+    fasta90 = tmp_path / "uniref90.fasta"
+    fasta50.write_text(">t50\nACDEFGHIK\n", encoding="utf-8")
+    fasta90.write_text(">t90\nACDEFGHIK\n", encoding="utf-8")
+    _run_top_level(tmp_path, executable, fasta50, fasta90, resume=False)
+
+    manifest_path = tmp_path / "manifests" / "mmseqs" / "uniref50" / "database.json"
+    database_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if mutation == "source":
+        _replace_preserving_metadata(fasta50, b">t50\nACDEFGHIL\n")
+    else:
+        target = Path(database_manifest["target_db"])
+        _replace_preserving_metadata(target, b"DB")
+
+    results = _run_top_level(tmp_path, executable, fasta50, fasta90, resume=True)
+
+    assert [result.skipped for result in results] == [False, True]
+    rebuilt = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert (
+        rebuilt["source_sha256"] != database_manifest["source_sha256"]
+        or rebuilt["database_content_sha256"]
+        != database_manifest["database_content_sha256"]
+        or rebuilt["publication_id"] != database_manifest["publication_id"]
+    )
+
+
+def test_top_level_resume_hashes_each_source_and_database_artifact_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import esmfold_experiment.mmseqs as mmseqs_module
+
+    executable = tmp_path / "mmseqs"
+    _metadata_fake_mmseqs(executable, tmp_path / "calls.json")
+    fasta50 = tmp_path / "uniref50.fasta"
+    fasta90 = tmp_path / "uniref90.fasta"
+    fasta50.write_text(">t50\nACDEFGHIK\n", encoding="utf-8")
+    fasta90.write_text(">t90\nACDEFGHIK\n", encoding="utf-8")
+    _run_top_level(tmp_path, executable, fasta50, fasta90, resume=False)
+    manifests = [
+        json.loads(
+            (tmp_path / "manifests" / "mmseqs" / name / "database.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        for name in ("uniref50", "uniref90")
+    ]
+    expected_paths = [fasta50.resolve(), fasta90.resolve()]
+    for manifest in manifests:
+        root = Path(manifest["database_root"])
+        expected_paths.extend(root / artifact["relative_path"] for artifact in manifest["artifacts"])
+    counts = {path: 0 for path in expected_paths}
+    original_sha256 = mmseqs_module._sha256
+
+    def counting_sha256(path: Path) -> str:
+        resolved = Path(path).resolve()
+        if resolved in counts:
+            counts[resolved] += 1
+        return original_sha256(path)
+
+    monkeypatch.setattr(mmseqs_module, "_sha256", counting_sha256)
+
+    results = _run_top_level(tmp_path, executable, fasta50, fasta90, resume=True)
+
+    assert all(result.skipped for result in results)
+    assert counts and set(counts.values()) == {1}
+
+
+def test_top_level_rejects_mismatched_trusted_source_sha256(tmp_path: Path) -> None:
+    executable = tmp_path / "mmseqs"
+    _metadata_fake_mmseqs(executable, tmp_path / "calls.json")
+    fasta50 = tmp_path / "uniref50.fasta"
+    fasta90 = tmp_path / "uniref90.fasta"
+    fasta50.write_text(">t50\nACDEFGHIK\n", encoding="utf-8")
+    fasta90.write_text(">t90\nACDEFGHIK\n", encoding="utf-8")
+    manifests = tmp_path / "manifests"
+    manifests.mkdir()
+    (manifests / "downloads.jsonl").write_text(
+        json.dumps(
+            {
+                "final_path": str(fasta50.resolve()),
+                "checksum_algorithm": "sha256",
+                "checksum": "0" * 64,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="trusted source SHA-256"):
+        _run_top_level(tmp_path, executable, fasta50, fasta90, resume=True)

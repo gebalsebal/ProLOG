@@ -479,56 +479,213 @@ def run_query_batch(
     return result
 
 
-def _database_is_complete(
+@dataclass(frozen=True)
+class SourceIdentity:
+    path: Path
+    size: int
+    sha256: str
+
+
+@dataclass(frozen=True)
+class DatabaseArtifactIdentity:
+    relative_path: str
+    size: int
+    sha256: str
+
+
+@dataclass(frozen=True)
+class DatabaseIdentity:
+    database: str
+    database_root: Path
+    target_db: Path
+    source: SourceIdentity
+    artifacts: Tuple[DatabaseArtifactIdentity, ...]
+    mmseqs_binary_sha256: str
+    mmseqs_version: str
+    publication_id: str
+    content_sha256: str
+
+    def batch_provenance(self) -> Mapping[str, Any]:
+        return {
+            "database": self.database,
+            "database_content_sha256": self.content_sha256,
+            "publication_id": self.publication_id,
+            "source_sha256": self.source.sha256,
+            "artifact_count": len(self.artifacts),
+        }
+
+
+def _trusted_source_sha256(source: Path, manifests_root: Path) -> Optional[str]:
+    provenance = Path(manifests_root) / "downloads.jsonl"
+    if not provenance.is_file():
+        return None
+    matches = set()
+    with provenance.open("r", encoding="utf-8") as handle:
+        for line_number, line in enumerate(handle, start=1):
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError as error:
+                raise ValueError(
+                    f"invalid download provenance at line {line_number}"
+                ) from error
+            if (
+                record.get("checksum_algorithm", "").lower() == "sha256"
+                and Path(record.get("final_path", "")).resolve() == source
+            ):
+                checksum = str(record.get("checksum", "")).lower()
+                try:
+                    valid = len(checksum) == 64 and int(checksum, 16) >= 0
+                except ValueError:
+                    valid = False
+                if not valid:
+                    raise ValueError("invalid trusted source SHA-256")
+                matches.add(checksum)
+    if len(matches) > 1:
+        raise ValueError("conflicting trusted source SHA-256 values")
+    return next(iter(matches), None)
+
+
+def _source_identity(source_fasta: Path, manifests_root: Path) -> SourceIdentity:
+    source = Path(source_fasta).resolve()
+    if not source.is_file():
+        raise FileNotFoundError(source)
+    before = source.stat()
+    checksum = _sha256(source)
+    after = source.stat()
+    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+        raise RuntimeError(f"source FASTA changed while hashing: {source}")
+    trusted = _trusted_source_sha256(source, manifests_root)
+    if trusted is not None and checksum != trusted:
+        raise ValueError(f"trusted source SHA-256 mismatch for {source}")
+    return SourceIdentity(path=source, size=after.st_size, sha256=checksum)
+
+
+def _database_artifacts(database_root: Path) -> Tuple[DatabaseArtifactIdentity, ...]:
+    root = Path(database_root).resolve()
+    files = sorted(
+        (path for path in root.rglob("*") if path.is_file()),
+        key=lambda path: path.relative_to(root).as_posix(),
+    )
+    return tuple(
+        DatabaseArtifactIdentity(
+            relative_path=path.relative_to(root).as_posix(),
+            size=path.stat().st_size,
+            sha256=_sha256(path),
+        )
+        for path in files
+    )
+
+
+def _artifact_records(
+    artifacts: Sequence[DatabaseArtifactIdentity],
+) -> list[Mapping[str, Any]]:
+    return [
+        {
+            "relative_path": artifact.relative_path,
+            "size": artifact.size,
+            "sha256": artifact.sha256,
+        }
+        for artifact in artifacts
+    ]
+
+
+def _database_identity(
+    *,
+    database: str,
+    database_root: Path,
+    source: SourceIdentity,
+    artifacts: Tuple[DatabaseArtifactIdentity, ...],
+    mmseqs: Mapping[str, Any],
+    publication_id: str,
+    target_relative_path: str = "target-db",
+) -> DatabaseIdentity:
+    artifact_names = {artifact.relative_path for artifact in artifacts}
+    if target_relative_path not in artifact_names:
+        raise RuntimeError("MMseqs createdb did not create the database prefix")
+    content = {
+        "identity_schema_version": 1,
+        "database": database,
+        "source_sha256": source.sha256,
+        "target_db_relative_path": target_relative_path,
+        "artifacts": _artifact_records(artifacts),
+        "mmseqs_builder": {
+            "binary_sha256": mmseqs["binary_sha256"],
+            "version": mmseqs["version"],
+        },
+    }
+    root = Path(database_root).resolve()
+    return DatabaseIdentity(
+        database=database,
+        database_root=root,
+        target_db=root / target_relative_path,
+        source=source,
+        artifacts=artifacts,
+        mmseqs_binary_sha256=str(mmseqs["binary_sha256"]),
+        mmseqs_version=str(mmseqs["version"]),
+        publication_id=publication_id,
+        content_sha256=_canonical_sha256(content),
+    )
+
+
+def _validated_database_identity(
     manifest: Path,
-    source_fasta: Path,
-    expected_mmseqs: Optional[Mapping[str, Any]] = None,
-) -> Optional[Path]:
+    database: str,
+    source: SourceIdentity,
+    mmseqs: Mapping[str, Any],
+) -> Optional[DatabaseIdentity]:
     try:
         payload = json.loads(manifest.read_text(encoding="utf-8"))
-        source_stat = source_fasta.stat()
-        target = Path(payload["target_db"])
-        target_stat = target.stat()
         if (
-            payload.get("schema_version") == 2
-            and payload.get("status") == "complete"
-            and isinstance(payload.get("source_sha256"), str)
-            and len(payload["source_sha256"]) == 64
-            and payload.get("source_fasta") == str(source_fasta.resolve())
-            and payload.get("source_size") == source_stat.st_size
-            and payload.get("source_mtime_ns") == source_stat.st_mtime_ns
-            and payload.get("target_size") == target_stat.st_size
-            and payload.get("target_mtime_ns") == target_stat.st_mtime_ns
-            and (
-                expected_mmseqs is None
-                or payload.get("mmseqs_builder") == dict(expected_mmseqs)
-            )
+            payload.get("schema_version") != 3
+            or payload.get("status") != "complete"
+            or payload.get("database") != database
+            or payload.get("source_fasta") != str(source.path)
+            or payload.get("source_size") != source.size
+            or payload.get("source_sha256") != source.sha256
+            or payload.get("mmseqs_builder") != dict(mmseqs)
         ):
-            return target
+            return None
+        database_root = Path(payload["database_root"]).resolve()
+        artifacts = _database_artifacts(database_root)
+        if _artifact_records(artifacts) != payload.get("artifacts"):
+            return None
+        identity = _database_identity(
+            database=database,
+            database_root=database_root,
+            source=source,
+            artifacts=artifacts,
+            mmseqs=mmseqs,
+            publication_id=str(payload["publication_id"]),
+            target_relative_path=str(payload["target_db_relative_path"]),
+        )
+        if (
+            identity.content_sha256 != payload.get("database_content_sha256")
+            or str(identity.target_db) != payload.get("target_db")
+        ):
+            return None
+        return identity
     except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
-        pass
-    return None
+        return None
 
 
 def ensure_target_database(
     *,
     executable: Path,
     database: str,
-    source_fasta: Path,
+    source_identity: SourceIdentity,
     work_root: Path,
     manifests_root: Path,
     resume: bool,
-    mmseqs_provenance: Optional[Mapping[str, Any]] = None,
-) -> Path:
-    """Create a target database without a persistent prefilter index."""
+    mmseqs_provenance: Mapping[str, Any],
+) -> DatabaseIdentity:
+    """Validate or atomically publish a complete createdb artifact set."""
 
-    source = Path(source_fasta).resolve()
-    if not source.is_file():
-        raise FileNotFoundError(source)
     manifest = Path(manifests_root) / "mmseqs" / database / "database.json"
     if resume:
-        completed = _database_is_complete(
-            manifest, source, expected_mmseqs=mmseqs_provenance
+        completed = _validated_database_identity(
+            manifest, database, source_identity, mmseqs_provenance
         )
         if completed is not None:
             return completed
@@ -538,50 +695,52 @@ def ensure_target_database(
     staging = Path(tempfile.mkdtemp(dir=database_parent, prefix=".build-"))
     staging_prefix = staging / "target-db"
     try:
-        run_mmseqs_command(executable, ["createdb", str(source), str(staging_prefix)])
-        if not staging_prefix.is_file():
-            raise RuntimeError("MMseqs createdb did not create the database prefix")
-        final_directory = staging.with_name(staging.name.removeprefix(".") + "-complete")
+        run_mmseqs_command(
+            executable, ["createdb", str(source_identity.path), str(staging_prefix)]
+        )
+        artifacts = _database_artifacts(staging)
+        publication_id = staging.name.removeprefix(".build-")
+        staged_identity = _database_identity(
+            database=database,
+            database_root=staging,
+            source=source_identity,
+            artifacts=artifacts,
+            mmseqs=mmseqs_provenance,
+            publication_id=publication_id,
+        )
+        final_directory = staging.with_name(f"build-{publication_id}-complete")
         os.replace(staging, final_directory)
-        target = final_directory / "target-db"
-        source_stat = source.stat()
-        target_stat = target.stat()
+        identity = DatabaseIdentity(
+            database=staged_identity.database,
+            database_root=final_directory.resolve(),
+            target_db=(final_directory / "target-db").resolve(),
+            source=staged_identity.source,
+            artifacts=staged_identity.artifacts,
+            mmseqs_binary_sha256=staged_identity.mmseqs_binary_sha256,
+            mmseqs_version=staged_identity.mmseqs_version,
+            publication_id=staged_identity.publication_id,
+            content_sha256=staged_identity.content_sha256,
+        )
         atomic_write_json({
-            "schema_version": 2,
+            "schema_version": 3,
             "status": "complete",
             "database": database,
-            "source_fasta": str(source),
-            "source_size": source_stat.st_size,
-            "source_mtime_ns": source_stat.st_mtime_ns,
-            "source_sha256": _sha256(source),
-            "target_db": str(target.resolve()),
-            "target_size": target_stat.st_size,
-            "target_mtime_ns": target_stat.st_mtime_ns,
+            "database_root": str(identity.database_root),
+            "target_db": str(identity.target_db),
+            "target_db_relative_path": "target-db",
+            "source_fasta": str(source_identity.path),
+            "source_size": source_identity.size,
+            "source_sha256": source_identity.sha256,
+            "artifacts": _artifact_records(identity.artifacts),
+            "publication_id": identity.publication_id,
+            "database_content_sha256": identity.content_sha256,
             "persistent_prefilter_index": False,
-            "mmseqs_builder": dict(mmseqs_provenance or _mmseqs_provenance(executable)),
+            "mmseqs_builder": dict(mmseqs_provenance),
         }, manifest)
-
-
-        return target
+        return identity
     except Exception:
         # Preserve the explicitly named .build directory for failed-run diagnosis.
         raise
-
-
-def _load_database_provenance(manifest: Path) -> Mapping[str, Any]:
-    payload = json.loads(manifest.read_text(encoding="utf-8"))
-    return {
-        "database": payload["database"],
-        "source_fasta": payload["source_fasta"],
-        "source_size": payload["source_size"],
-        "source_mtime_ns": payload["source_mtime_ns"],
-        "source_sha256": payload["source_sha256"],
-        "target_db": payload["target_db"],
-        "target_size": payload["target_size"],
-        "target_mtime_ns": payload["target_mtime_ns"],
-        "mmseqs_builder": payload["mmseqs_builder"],
-        "manifest_sha256": _canonical_sha256(payload),
-    }
 
 
 def _write_database_summary(results: Sequence[BatchResult], destination: Path) -> pd.DataFrame:
@@ -632,17 +791,16 @@ def run_uniref_searches(
         ("uniref50", uniref50_fasta),
         ("uniref90", uniref90_fasta),
     ):
-        target_db = ensure_target_database(
+        source_identity = _source_identity(source_fasta, manifests_root)
+        target_identity = ensure_target_database(
             executable=executable,
             database=database,
-            source_fasta=source_fasta,
+            source_identity=source_identity,
             work_root=work_root,
             manifests_root=manifests_root,
             resume=resume,
             mmseqs_provenance=mmseqs_identity,
         )
-        database_manifest = Path(manifests_root) / "mmseqs" / database / "database.json"
-        target_identity = _load_database_provenance(database_manifest)
         database_results = []
         for start in range(0, len(cohort), batch_size):
             batch_id = f"{start // batch_size:05d}"
@@ -652,14 +810,14 @@ def run_uniref_searches(
                 database=database,
                 batch_id=batch_id,
                 cohort=batch,
-                target_db=target_db,
+                target_db=target_identity.target_db,
                 work_root=work_root,
                 manifests_root=manifests_root,
                 thresholds=thresholds,
                 threads=threads,
                 resume=resume,
                 reclaim_temp=reclaim_temp,
-                target_provenance=target_identity,
+                target_provenance=target_identity.batch_provenance(),
                 mmseqs_provenance=mmseqs_identity,
             )
             database_results.append(result)
