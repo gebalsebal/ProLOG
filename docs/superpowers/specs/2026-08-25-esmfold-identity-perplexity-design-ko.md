@@ -174,10 +174,14 @@ perplexity 결과를 join한다. 150M과 650M checkpoint 결과를 분리해 보
 - bootstrap confidence interval을 포함한 Spearman·Pearson association
 - ESMFold figure와 비교 가능한 log-scale hit-count bin
 - hit, identity, coverage, Neff bin별 P@L 및 pseudo-perplexity 추세
+- 모델별 pseudo-perplexity(x축)–long-range P@L(y축) 산점도. 각 점은 한
+  protein이며 stable protein ID를 보존한다. hit 수, maximum identity,
+  sequence OOD, evolutionary-signal OOD를 색상 또는 panel로 구분한다.
 - sequence length와 contact density를 통제한 partial association
 - 두 model size 간 비교
 - coverage threshold sensitivity analysis
 - low-depth/low-perplexity 및 low-identity/low-perplexity 후보 순위
+- high-perplexity/low-P@L 후보 순위와 산점도상 protein ID annotation
 - missingness와 failure 요약
 
 후보 순위는 length bin 내부의 robust z-score를 사용하며 원 측정값을 함께
@@ -196,11 +200,19 @@ result에는 최소한 다음 필드를 포함한다.
 - proxy OOD label
 - 150M·650M pseudo-perplexity
 - 150M·650M long-range P@L
+- 모델별 `(protein_id, model_name, pseudo_perplexity, long_range_p_at_l)` pair
 - 처리 상태와 실패 이유
 
-최종 보고서는 figure, summary table, candidate table, 정확한 configuration,
-provenance, limitation을 포함한다. 중간 출력은 dependency 가용성에 따라 TSV나
-Parquet을 사용하며, format 선택만을 위해 새 runtime dependency를 추가하지 않는다.
+모든 protein–model 조합을 long-format pair table로 별도 저장하여 이후 threshold나
+후보 정의가 바뀌어도 추론을 다시 실행하지 않도록 한다. 산점도 원본 table에는
+protein ID, sequence length, hit 수, identity, coverage, Neff, OOD label과 처리
+상태를 함께 기록한다. 후보 판정 threshold는 configuration과 결과 metadata에
+남기며 원 측정값을 제거하지 않는다.
+
+최종 보고서는 perplexity–P@L 산점도, summary table, candidate table, 정확한
+configuration, provenance, limitation을 포함한다. 중간 출력은 dependency
+가용성에 따라 TSV나 Parquet을 사용하며, format 선택만을 위해 새 runtime
+dependency를 추가하지 않는다.
 
 ## 오류 처리와 재시작
 
