@@ -80,6 +80,14 @@ def test_require_free_space_rejects_insufficient_reserve(
         require_free_space(tmp_path / "not-created-yet", 8.0)
 
 
+@pytest.mark.parametrize("minimum_free_gib", [7.99, float("nan"), float("inf")])
+def test_require_free_space_enforces_finite_eight_gib_reserve(
+    tmp_path: Path, minimum_free_gib: float
+) -> None:
+    with pytest.raises(ValueError, match="minimum_free_gib.*8"):
+        require_free_space(tmp_path, minimum_free_gib)
+
+
 def test_read_completed_ids_recovers_from_truncated_final_record(
     tmp_path: Path,
 ) -> None:
@@ -92,6 +100,20 @@ def test_read_completed_ids_recovers_from_truncated_final_record(
     )
 
     assert read_completed_ids(manifest) == {"T0001", "T0002"}
+
+
+def test_read_completed_ids_rejects_newline_terminated_corruption(
+    tmp_path: Path,
+) -> None:
+    manifest = tmp_path / "stage.jsonl"
+    manifest.write_text(
+        '{"protein_id": "T0001", "status": "ok"}\n'
+        '{"protein_id": "T0002"\n',
+        encoding="utf-8",
+    )
+
+    with pytest.raises(json.JSONDecodeError):
+        read_completed_ids(manifest)
 
 
 def test_read_completed_ids_returns_empty_set_for_missing_manifest(

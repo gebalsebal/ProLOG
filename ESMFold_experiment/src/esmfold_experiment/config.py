@@ -1,10 +1,14 @@
 """Typed experiment configuration loaded from YAML."""
 
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
 import yaml
+
+
+MINIMUM_FREE_GIB = 8.0
 
 
 @dataclass(frozen=True)
@@ -53,7 +57,10 @@ def _number(section: Mapping[str, Any], field: str) -> float:
     value = section.get(field)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{field} must be a number")
-    return float(value)
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"{field} must be finite")
+    return number
 
 
 def _integer(section: Mapping[str, Any], field: str) -> int:
@@ -107,8 +114,8 @@ def load_config(path: Path) -> ExperimentConfig:
     runtime = _mapping(document.get("runtime"), "runtime")
     dca = _mapping(document.get("dca"), "dca")
     minimum_free_gib = _number(runtime, "minimum_free_gib")
-    if minimum_free_gib < 0:
-        raise ValueError("minimum_free_gib must be non-negative")
+    if minimum_free_gib < MINIMUM_FREE_GIB:
+        raise ValueError(f"minimum_free_gib must be at least {MINIMUM_FREE_GIB:g} GiB")
 
     return ExperimentConfig(
         paths=PathsConfig(

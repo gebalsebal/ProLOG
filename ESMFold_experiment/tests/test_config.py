@@ -75,6 +75,50 @@ def test_load_config_rejects_invalid_thresholds(
         load_config(config_path)
 
 
+@pytest.mark.parametrize(
+    ("field", "current", "invalid"),
+    [
+        ("identity", "0.3", ".nan"),
+        ("e_value", "1.0", ".inf"),
+    ],
+)
+def test_load_config_rejects_non_finite_numbers(
+    tmp_path: Path, field: str, current: str, invalid: str
+) -> None:
+    config_path = tmp_path / "experiment.yaml"
+    _write_config(config_path)
+    config_path.write_text(
+        config_path.read_text(encoding="utf-8").replace(
+            f"{field}: {current}", f"{field}: {invalid}"
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match=field):
+        load_config(config_path)
+
+
+@pytest.mark.parametrize(
+    ("minimum_free_gib", "message"),
+    [(7.99, "minimum_free_gib.*8"), (".nan", "finite"), (".inf", "finite")],
+)
+def test_load_config_enforces_finite_eight_gib_reserve(
+    tmp_path: Path, minimum_free_gib: object, message: str
+) -> None:
+    config_path = tmp_path / "experiment.yaml"
+    _write_config(config_path)
+    config_path.write_text(
+        config_path.read_text(encoding="utf-8").replace(
+            "minimum_free_gib: 8.0",
+            f"minimum_free_gib: {minimum_free_gib}",
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match=message):
+        load_config(config_path)
+
+
 def test_primary_config_uses_fractional_scientific_defaults() -> None:
     config_path = Path(__file__).parents[1] / "configs" / "experiment1.yaml"
 
