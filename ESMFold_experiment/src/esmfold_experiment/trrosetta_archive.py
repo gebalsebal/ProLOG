@@ -4,6 +4,7 @@ import io
 import os
 import tarfile
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterable, Mapping, Tuple
 
@@ -15,6 +16,13 @@ from esmfold_experiment.msa import (
     normalize_encoded_msa_to_query,
     write_normalized_a3m,
 )
+
+
+@dataclass(frozen=True)
+class PdbArchiveInventory:
+    directory: Path
+    unexpected_ids: Tuple[str, ...]
+
 
 
 def _atomic_write_bytes(payload: bytes, destination: Path) -> None:
@@ -59,15 +67,18 @@ def _atomic_write_normalized(normalized: NormalizedMsa, destination: Path) -> No
 
 def extract_pdb_archive(
     archive_path: Path, protein_ids: Iterable[str], destination: Path
-) -> Path:
+) -> PdbArchiveInventory:
     """Extract exact cohort PDB basenames in one compressed-archive pass."""
 
     expected = {f"{protein_id}.pdb" for protein_id in protein_ids}
     seen = set()
+    unexpected = set()
     with tarfile.open(archive_path, "r:*") as archive:
         for member in archive:
             basename = Path(member.name).name
             if basename not in expected:
+                if basename.casefold().endswith(".pdb"):
+                    unexpected.add(Path(basename).stem)
                 continue
             if basename in seen:
                 raise ValueError(f"Duplicate PDB archive member basename: {basename}")
@@ -78,7 +89,7 @@ def extract_pdb_archive(
                 raise ValueError(f"Could not read PDB archive member: {member.name}")
             _atomic_write_bytes(handle.read(), destination / basename)
             seen.add(basename)
-    return destination
+    return PdbArchiveInventory(destination, tuple(sorted(unexpected)))
 
 
 def prepare_npz_msa_archive(
@@ -96,6 +107,12 @@ def prepare_npz_msa_archive(
             basename = Path(member.name).name
             protein_id = expected.get(basename)
             if protein_id is None:
+                if basename.casefold().endswith(".npz"):
+                    unexpected_id = Path(basename).stem
+                    source = f"{Path(archive_path).resolve()}::{member.name}"
+                    rows[unexpected_id] = _failed_row(
+                        unexpected_id, source, "unexpected NPZ archive member"
+                    )
                 continue
             source = f"{Path(archive_path).resolve()}::{member.name}"
             normalized_path = (destination / f"{protein_id}.a3m").resolve()
@@ -142,7 +159,11 @@ def prepare_npz_msa_archive(
                 str(Path(archive_path).resolve()),
                 f"missing NPZ archive member: {protein_id}.npz",
             )
-    return pd.DataFrame([rows[protein_id] for protein_id in sequences])
+    ordered_rows = [rows[protein_id] for protein_id in sequences]
+    ordered_rows.extend(
+        rows[protein_id] for protein_id in sorted(set(rows) - set(sequences))
+    )
+    return pd.DataFrame(ordered_rows)
 
 
 def _failed_row(protein_id: str, source: str, reason: str) -> dict:

@@ -34,6 +34,9 @@ def test_load_cohort_reports_duplicate_and_malformed_records() -> None:
     assert "invalid protein ID" in caught.value.diagnostic
 
 
-def test_load_cohort_fails_with_count_diagnostic() -> None:
-    with pytest.raises(CohortValidationError, match="expected 15051 unique IDs, observed 3"):
+def test_load_cohort_defaults_to_canonical_id_validation() -> None:
+    with pytest.raises(CohortValidationError) as caught:
         load_cohort(FIXTURE / "cohort.fasta")
+
+    assert "missing IDs:" in caught.value.diagnostic
+    assert "unexpected IDs: protA, protB, protC" in caught.value.diagnostic

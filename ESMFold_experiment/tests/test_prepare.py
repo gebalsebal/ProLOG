@@ -47,6 +47,7 @@ def test_prepare_cli_emits_status_tables_and_normalized_artifacts(tmp_path: Path
             "--pdb-dir", str(FIXTURE / "pdb"),
             "--a3m-dir", str(FIXTURE / "a3m"),
             "--output-root", str(output_root),
+            "--fixture-mode",
             "--expected-count", "3",
         ],
         check=True,

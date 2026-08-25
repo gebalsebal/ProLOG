@@ -3,12 +3,15 @@
 import re
 import tarfile
 from pathlib import Path
-from typing import Iterator, List, Tuple
+from typing import Collection, Iterator, List, Optional, Tuple
 
 import pandas as pd
 
 
 DEFAULT_TRROSETTA_COUNT = 15_051
+CANONICAL_TRROSETTA_IDS_PATH = (
+    Path(__file__).with_name("resources") / "trrosetta_15051_ids.txt"
+)
 _PROTEIN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _AMINO_ACIDS = frozenset("ACDEFGHIKLMNPQRSTVWYBXZJUO")
 
@@ -63,13 +66,45 @@ def _fasta_records(text: str) -> Iterator[Tuple[str, str]]:
         yield header, "".join(sequence)
 
 
+def load_expected_ids(path: Path) -> Tuple[str, ...]:
+    """Load a unique, validated stable-ID manifest in declared order."""
+
+    expected = []
+    seen = set()
+    for line_number, raw_line in enumerate(
+        Path(path).read_text(encoding="utf-8").splitlines(), start=1
+    ):
+        protein_id = raw_line.strip()
+        if not protein_id or protein_id.startswith("#"):
+            continue
+        if protein_id in seen:
+            raise ValueError(
+                f"duplicate expected ID at line {line_number}: {protein_id}"
+            )
+        if not _PROTEIN_ID.fullmatch(protein_id):
+            raise ValueError(f"invalid expected ID at line {line_number}: {protein_id}")
+        seen.add(protein_id)
+        expected.append(protein_id)
+    if not expected:
+        raise ValueError("expected-ID manifest must contain at least one ID")
+    return tuple(expected)
+
+
 def load_cohort(
-    fasta_path: Path, expected_count: int = DEFAULT_TRROSETTA_COUNT
+    fasta_path: Path,
+    expected_count: Optional[int] = None,
+    *,
+    expected_ids: Optional[Collection[str]] = None,
 ) -> pd.DataFrame:
     """Parse a FASTA into one status-bearing row per stable protein ID."""
 
-    if expected_count <= 0:
+    if expected_ids is None and expected_count is None:
+        expected_ids = load_expected_ids(CANONICAL_TRROSETTA_IDS_PATH)
+    if expected_ids is None and (expected_count is None or expected_count <= 0):
         raise ValueError("expected_count must be greater than zero")
+    expected_id_set = set(expected_ids) if expected_ids is not None else None
+    if expected_id_set is not None and len(expected_id_set) != len(expected_ids):
+        raise ValueError("expected_ids must be unique")
     grouped = {}
     invalid_ids: List[str] = []
     for record_index, (header, raw_sequence) in enumerate(
@@ -110,7 +145,15 @@ def load_cohort(
     )
     observed = len(grouped)
     diagnostics = []
-    if observed != expected_count:
+    if expected_id_set is not None:
+        observed_ids = set(grouped)
+        missing_ids = sorted(expected_id_set - observed_ids)
+        unexpected_ids = sorted(observed_ids - expected_id_set)
+        if missing_ids:
+            diagnostics.append(f"missing IDs: {', '.join(missing_ids)}")
+        if unexpected_ids:
+            diagnostics.append(f"unexpected IDs: {', '.join(unexpected_ids)}")
+    elif observed != expected_count:
         diagnostics.append(f"expected {expected_count} unique IDs, observed {observed}")
     if duplicate_ids:
         diagnostics.append(f"duplicate IDs: {', '.join(sorted(duplicate_ids))}")

@@ -63,6 +63,7 @@ dca:
             sys.executable,
             "scripts/prepare_trrosetta.py",
             "--config", str(config),
+            "--fixture-mode",
             "--expected-count", "3",
         ],
         check=True,
