@@ -1,0 +1,132 @@
+"""Typed experiment configuration loaded from YAML."""
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Mapping
+
+import yaml
+
+
+@dataclass(frozen=True)
+class PathsConfig:
+    data_root: Path
+    results_root: Path
+    manifests_root: Path
+
+
+@dataclass(frozen=True)
+class ThresholdsConfig:
+    identity: float
+    query_coverage: float
+    e_value: float
+    contact_distance_angstrom: float
+    long_range_separation: int
+
+
+@dataclass(frozen=True)
+class RuntimeConfig:
+    minimum_free_gib: float
+
+
+@dataclass(frozen=True)
+class DCAConfig:
+    pseudocount: float
+    minimum_neff: float
+    bootstrap_replicates: int
+
+
+@dataclass(frozen=True)
+class ExperimentConfig:
+    paths: PathsConfig
+    thresholds: ThresholdsConfig
+    runtime: RuntimeConfig
+    dca: DCAConfig
+
+
+def _mapping(value: Any, field: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{field} must be a mapping")
+    return value
+
+
+def _number(section: Mapping[str, Any], field: str) -> float:
+    value = section.get(field)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field} must be a number")
+    return float(value)
+
+
+def _integer(section: Mapping[str, Any], field: str) -> int:
+    value = section.get(field)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{field} must be an integer")
+    return value
+
+
+def _fraction(section: Mapping[str, Any], field: str, *, allow_zero: bool) -> float:
+    value = _number(section, field)
+    valid_lower_bound = value >= 0.0 if allow_zero else value > 0.0
+    if not valid_lower_bound or value > 1.0:
+        interval = "[0, 1]" if allow_zero else "(0, 1]"
+        raise ValueError(f"{field} must be a fraction in {interval}")
+    return value
+
+
+def _positive(section: Mapping[str, Any], field: str) -> float:
+    value = _number(section, field)
+    if value <= 0:
+        raise ValueError(f"{field} must be greater than zero")
+    return value
+
+
+def _positive_integer(section: Mapping[str, Any], field: str) -> int:
+    value = _integer(section, field)
+    if value <= 0:
+        raise ValueError(f"{field} must be greater than zero")
+    return value
+
+
+def _resolve_path(config_directory: Path, value: Any, field: str) -> Path:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{field} must be a non-empty path string")
+    resolved = Path(value).expanduser()
+    if not resolved.is_absolute():
+        resolved = config_directory / resolved
+    return resolved.resolve()
+
+
+def load_config(path: Path) -> ExperimentConfig:
+    """Load, validate, and resolve an experiment YAML configuration."""
+
+    config_path = Path(path).expanduser().resolve()
+    with config_path.open(encoding="utf-8") as handle:
+        document = _mapping(yaml.safe_load(handle), "config")
+
+    paths = _mapping(document.get("paths"), "paths")
+    thresholds = _mapping(document.get("thresholds"), "thresholds")
+    runtime = _mapping(document.get("runtime"), "runtime")
+    dca = _mapping(document.get("dca"), "dca")
+    minimum_free_gib = _number(runtime, "minimum_free_gib")
+    if minimum_free_gib < 0:
+        raise ValueError("minimum_free_gib must be non-negative")
+
+    return ExperimentConfig(
+        paths=PathsConfig(
+            data_root=_resolve_path(config_path.parent, paths.get("data_root"), "data_root"),
+            results_root=_resolve_path(config_path.parent, paths.get("results_root"), "results_root"),
+            manifests_root=_resolve_path(config_path.parent, paths.get("manifests_root"), "manifests_root"),
+        ),
+        thresholds=ThresholdsConfig(
+            identity=_fraction(thresholds, "identity", allow_zero=True),
+            query_coverage=_fraction(thresholds, "query_coverage", allow_zero=False),
+            e_value=_positive(thresholds, "e_value"),
+            contact_distance_angstrom=_positive(thresholds, "contact_distance_angstrom"),
+            long_range_separation=_positive_integer(thresholds, "long_range_separation"),
+        ),
+        runtime=RuntimeConfig(minimum_free_gib=minimum_free_gib),
+        dca=DCAConfig(
+            pseudocount=_fraction(dca, "pseudocount", allow_zero=True),
+            minimum_neff=_positive(dca, "minimum_neff"),
+            bootstrap_replicates=_positive_integer(dca, "bootstrap_replicates"),
+        ),
+    )
