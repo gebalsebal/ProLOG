@@ -208,8 +208,8 @@ def _fake_mmseqs(path: Path, log: Path, *, fail_convert: bool = False) -> None:
         "command = sys.argv[1]\n"
         "if command == 'createdb': pathlib.Path(sys.argv[3]).write_text('db')\n"
         "elif command == 'search':\n"
-        " pathlib.Path(sys.argv[4]).mkdir(parents=True, exist_ok=True)\n"
-        " pathlib.Path(sys.argv[3]).write_text('results')\n"
+        " pathlib.Path(sys.argv[5]).mkdir(parents=True, exist_ok=True)\n"
+        " pathlib.Path(sys.argv[4]).write_text('results')\n"
         "elif command == 'convertalis':\n"
         + (" sys.exit(9)\n" if fail_convert else " pathlib.Path(sys.argv[5]).write_text('q1\\tt1\\t1e-20\\t80\\t42.5\\t85\\t1\\t85\\t100\\t2\\t86\\t120\\t0.85\\t0.708333\\n')\n"),
         encoding="utf-8",
@@ -252,8 +252,8 @@ def test_run_batch_persists_conversion_and_summary_then_reclaims_only_temp(
     assert summary.loc[0, "query"] == "q1"
     assert summary.loc[0, "max_identity_all"] == pytest.approx(0.425)
     calls = json.loads(log.read_text(encoding="utf-8"))
-    assert [call[0] for call in calls] == ["createdb", "search", "convertalis"]
-    assert calls[2][-2:] == ["--format-output", ",".join(MMSEQS_COLUMNS)]
+    assert [call[0] for call in calls] == ["version", "createdb", "search", "convertalis"]
+    assert calls[3][-2:] == ["--format-output", ",".join(MMSEQS_COLUMNS)]
     assert "createindex" not in [call[0] for call in calls]
 
 
@@ -284,7 +284,9 @@ def test_run_batch_resume_skips_only_verified_complete_transaction(tmp_path: Pat
     result = run_query_batch(resume=True, **arguments)
 
     assert result.skipped is True
-    assert json.loads(log.read_text(encoding="utf-8")) == calls_before
+    calls_after = json.loads(log.read_text(encoding="utf-8"))
+    assert calls_after[:-1] == calls_before
+    assert calls_after[-1] == ["version"]
 
 
 def test_run_batch_keeps_configured_temp_when_conversion_fails(tmp_path: Path) -> None:
@@ -310,7 +312,7 @@ def test_run_batch_keeps_configured_temp_when_conversion_fails(tmp_path: Path) -
             reclaim_temp=True,
         )
 
-    assert (tmp_path / "work" / "mmseqs" / "uniref90" / "batches" / "00003" / "tmp").is_dir()
+    assert len(list((tmp_path / "work" / "mmseqs" / "uniref90" / "batches" / "00003" / "attempts").glob("*/tmp"))) == 1
     assert not (tmp_path / "manifests" / "mmseqs" / "uniref90" / "00003.json").exists()
 
 
@@ -407,3 +409,148 @@ mmseqs:
     assert final.is_file()
     table = pd.read_csv(final, sep="\t")
     assert not bool(table.loc[0, "strict_proxy_ood"])
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [
+        ("qcov", -0.01),
+        ("qcov", 1.01),
+        ("qcov", float("nan")),
+        ("qcov", float("inf")),
+        ("tcov", -0.01),
+        ("tcov", 1.01),
+        ("tcov", float("nan")),
+        ("tcov", float("inf")),
+    ],
+)
+def test_summarize_rejects_invalid_coverage_at_public_boundary(
+    column: str, value: float
+) -> None:
+    hits = _hits(
+        ("q1", "t1", 0.5, 50.0, 0.35, 80, 1, 80, 100, 1, 80, 100, 0.80, 0.80)
+    )
+    hits.loc[0, column] = value
+
+    with pytest.raises(ValueError, match=column):
+        summarize_hits(hits, THRESHOLDS)
+
+
+def _metadata_fake_mmseqs(
+    path: Path,
+    log: Path,
+    *,
+    output_evalue: float = 0.5,
+    version: str = "fake-mmseqs-v1",
+) -> None:
+    path.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, pathlib, sys\n"
+        f"log = pathlib.Path({str(log)!r})\n"
+        "calls = json.loads(log.read_text()) if log.exists() else []\n"
+        "calls.append(sys.argv[1:])\n"
+        "log.write_text(json.dumps(calls))\n"
+        "command = sys.argv[1]\n"
+        f"if command == 'version': print({version!r})\n"
+        "elif command == 'createdb':\n"
+        " db = pathlib.Path(sys.argv[3])\n"
+        " if db.exists(): sys.exit(12)\n"
+        " db.write_text('db')\n"
+        "elif command == 'search':\n"
+        " pathlib.Path(sys.argv[5]).mkdir(parents=True, exist_ok=True)\n"
+        " pathlib.Path(sys.argv[4]).write_text('results')\n"
+        "elif command == 'convertalis':\n"
+        f" pathlib.Path(sys.argv[5]).write_text('q1\\tt1\\t{output_evalue}\\t80\\t42.5\\t85\\t1\\t85\\t100\\t2\\t86\\t120\\t0.85\\t0.708333\\n')\n",
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+
+
+def test_search_requests_required_evalue_and_retains_midrange_hit(tmp_path: Path) -> None:
+    from esmfold_experiment.mmseqs import run_query_batch
+
+    executable = tmp_path / "mmseqs"
+    log = tmp_path / "calls.json"
+    _metadata_fake_mmseqs(executable, log, output_evalue=0.5)
+    target_db = tmp_path / "target-db"
+    target_db.write_text("target-v1", encoding="utf-8")
+
+    result = run_query_batch(
+        executable=executable,
+        database="uniref50",
+        batch_id="00000",
+        cohort=pd.DataFrame([{"protein_id": "q1", "sequence": "ACDEFGHIK"}]),
+        target_db=target_db,
+        work_root=tmp_path / "work",
+        manifests_root=tmp_path / "manifests",
+        thresholds=THRESHOLDS,
+        threads=1,
+        resume=False,
+        reclaim_temp=True,
+    )
+
+    calls = json.loads(log.read_text(encoding="utf-8"))
+    search = next(call for call in calls if call[0] == "search")
+    assert search[search.index("-e") + 1] == "1.0"
+    summary = pd.read_csv(result.summary_tsv, sep="\t")
+    assert summary.loc[0, "hit_count"] == 1
+    assert summary.loc[0, "selected_evalue"] == pytest.approx(0.5)
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ["protein_id", "sequence", "target", "thresholds", "threads", "binary"],
+)
+def test_resume_reruns_when_scientific_or_command_provenance_changes(
+    tmp_path: Path, mutation: str
+) -> None:
+    from esmfold_experiment.mmseqs import run_query_batch
+
+    executable = tmp_path / "mmseqs"
+    log = tmp_path / "calls.json"
+    _metadata_fake_mmseqs(executable, log)
+    target_db = tmp_path / "target-db"
+    target_db.write_text("target-v1", encoding="utf-8")
+    cohort = pd.DataFrame([{"protein_id": "q1", "sequence": "ACDEFGHIK"}])
+    arguments = dict(
+        executable=executable,
+        database="uniref50",
+        batch_id="00000",
+        cohort=cohort,
+        target_db=target_db,
+        work_root=tmp_path / "work",
+        manifests_root=tmp_path / "manifests",
+        thresholds=THRESHOLDS,
+        threads=1,
+        reclaim_temp=True,
+    )
+    run_query_batch(resume=False, **arguments)
+
+    if mutation == "protein_id":
+        arguments["cohort"] = pd.DataFrame(
+            [{"protein_id": "q2", "sequence": "ACDEFGHIK"}]
+        )
+    elif mutation == "sequence":
+        arguments["cohort"] = pd.DataFrame(
+            [{"protein_id": "q1", "sequence": "ACDEFGHIL"}]
+        )
+    elif mutation == "target":
+        target_db.write_text("target-v2", encoding="utf-8")
+    elif mutation == "thresholds":
+        arguments["thresholds"] = SimilarityThresholds(identity=0.31)
+    elif mutation == "threads":
+        arguments["threads"] = 2
+    elif mutation == "binary":
+        executable.write_text(
+            executable.read_text(encoding="utf-8") + "# changed binary build\n",
+            encoding="utf-8",
+        )
+
+    result = run_query_batch(resume=True, **arguments)
+
+    assert result.skipped is False
+
+
+def test_similarity_thresholds_requires_scientific_evalue_boundary_one() -> None:
+    with pytest.raises(ValueError, match="exactly 1.0"):
+        SimilarityThresholds(evalue=0.5)

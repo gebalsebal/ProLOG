@@ -36,8 +36,8 @@ class SimilarityThresholds:
         fractions = (self.identity, self.primary_coverage) + tuple(self.coverage_thresholds)
         if any(not math.isfinite(value) or value < 0.0 or value > 1.0 for value in fractions):
             raise ValueError("identity and coverage thresholds must be fractions in [0, 1]")
-        if not math.isfinite(self.evalue) or self.evalue <= 0.0:
-            raise ValueError("evalue must be finite and greater than zero")
+        if not math.isfinite(self.evalue) or self.evalue != 1.0:
+            raise ValueError("evalue must be exactly 1.0")
 
 
 @dataclass(frozen=True)
@@ -95,13 +95,15 @@ def summarize_hits(
     missing = set(MMSEQS_COLUMNS).difference(hits.columns)
     if missing:
         raise ValueError(f"missing MMseqs columns: {', '.join(sorted(missing))}")
+    for column in ("pident", "qcov", "tcov"):
+        values = pd.to_numeric(hits[column], errors="raise")
+        if not values.between(0.0, 1.0).all():
+            raise ValueError(f"{column} must be a finite fraction in [0, 1] at the Python boundary")
     queries = list(dict.fromkeys(
         str(value) for value in (query_ids if query_ids is not None else hits["query"].tolist())
     ))
     valid = hits.loc[hits["evalue"] < thresholds.evalue].copy()
     if not valid.empty:
-        if not valid["pident"].between(0.0, 1.0).all():
-            raise ValueError("pident must be a fraction in [0, 1] at the Python boundary")
         valid = valid.sort_values(
             ["query", "target", "pident", "qcov", "tcov", "alnlen", "evalue", "bits"],
             ascending=[True, True, False, False, False, False, True, False],
@@ -206,6 +208,68 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _canonical_sha256(payload: Mapping[str, Any]) -> str:
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _batch_content_sha256(cohort: pd.DataFrame) -> str:
+    records = [
+        {"protein_id": str(record.protein_id), "sequence": str(record.sequence)}
+        for record in cohort.itertuples(index=False)
+    ]
+    return _canonical_sha256({"ordered_records": records})
+
+
+def _mmseqs_provenance(executable: Path) -> Mapping[str, Any]:
+    binary = Path(executable).resolve()
+    version = run_mmseqs_command(binary, ["version"]).stdout.strip()
+    return {
+        "binary": str(binary),
+        "binary_sha256": _sha256(binary),
+        "version": version,
+    }
+
+
+def _target_file_provenance(target_db: Path) -> Mapping[str, Any]:
+    target = Path(target_db).resolve()
+    return {"target_db": str(target), "target_sha256": _sha256(target)}
+
+
+def _batch_provenance(
+    cohort: pd.DataFrame,
+    target: Mapping[str, Any],
+    thresholds: SimilarityThresholds,
+    mmseqs: Mapping[str, Any],
+    threads: int,
+) -> Mapping[str, Any]:
+    return {
+        "provenance_schema_version": 1,
+        "batch_content_sha256": _batch_content_sha256(cohort),
+        "query_count": int(len(cohort)),
+        "target_database": dict(target),
+        "thresholds": {
+            "identity": thresholds.identity,
+            "primary_coverage": thresholds.primary_coverage,
+            "coverage_thresholds": list(thresholds.coverage_thresholds),
+            "evalue": thresholds.evalue,
+        },
+        "output_schema": {
+            "columns": list(MMSEQS_COLUMNS),
+            "pident_unit": "fraction",
+            "coverage_unit": "fraction",
+        },
+        "mmseqs": dict(mmseqs),
+        "command": {
+            "threads": threads,
+            "search_evalue": thresholds.evalue,
+            "format_output": ",".join(MMSEQS_COLUMNS),
+            "persistent_prefilter_index": False,
+        },
+    }
+
+
+
 def write_batch_manifest(
     path: Path,
     *,
@@ -214,6 +278,7 @@ def write_batch_manifest(
     query_ids: Iterable[str],
     converted_tsv: Path,
     summary_tsv: Path,
+    provenance: Optional[Mapping[str, Any]] = None,
 ) -> None:
     """Atomically commit a completed batch transaction manifest."""
 
@@ -222,11 +287,12 @@ def write_batch_manifest(
     if not converted.is_file() or not summary.is_file():
         raise FileNotFoundError("batch artifacts must exist before manifest commit")
     atomic_write_json({
-        "schema_version": 1,
+        "schema_version": 2,
         "status": "complete",
         "database": database,
         "batch_id": batch_id,
         "query_ids": list(query_ids),
+        "provenance": dict(provenance or {}),
         "artifacts": {
             "converted_tsv": {"path": str(converted), "sha256": _sha256(converted)},
             "summary_tsv": {"path": str(summary), "sha256": _sha256(summary)},
@@ -234,16 +300,26 @@ def write_batch_manifest(
     }, path)
 
 
-def batch_is_complete(path: Path, database: str, batch_id: str) -> bool:
+def batch_is_complete(
+    path: Path,
+    database: str,
+    batch_id: str,
+    expected_provenance: Optional[Mapping[str, Any]] = None,
+) -> bool:
     """Return true only for a complete manifest whose artifacts still verify."""
 
     manifest = Path(path)
     try:
         payload = json.loads(manifest.read_text(encoding="utf-8"))
         if (
-            payload.get("status") != "complete"
+            payload.get("schema_version") != 2
+            or payload.get("status") != "complete"
             or payload.get("database") != database
             or payload.get("batch_id") != batch_id
+            or (
+                expected_provenance is not None
+                and payload.get("provenance") != dict(expected_provenance)
+            )
         ):
             return False
         artifacts = payload["artifacts"]
@@ -313,11 +389,19 @@ def run_query_batch(
     threads: int,
     resume: bool,
     reclaim_temp: bool,
+    target_provenance: Optional[Mapping[str, Any]] = None,
+    mmseqs_provenance: Optional[Mapping[str, Any]] = None,
 ) -> BatchResult:
     """Run one atomic MMseqs query-batch transaction."""
 
     if threads <= 0:
         raise ValueError("threads must be greater than zero")
+    query_ids = cohort["protein_id"].astype(str).tolist()
+    resolved_mmseqs = dict(mmseqs_provenance or _mmseqs_provenance(executable))
+    resolved_target = dict(target_provenance or _target_file_provenance(target_db))
+    provenance = _batch_provenance(
+        cohort, resolved_target, thresholds, resolved_mmseqs, threads
+    )
     batch_directory = Path(work_root) / "mmseqs" / database / "batches" / batch_id
     temp_directory = batch_directory / "tmp"
     converted_tsv = Path(work_root) / "mmseqs" / database / "converted" / f"{batch_id}.tsv"
@@ -332,13 +416,29 @@ def run_query_batch(
         temp_directory=temp_directory,
         skipped=False,
     )
-    if resume and batch_is_complete(manifest, database, batch_id):
+    if resume and batch_is_complete(
+        manifest, database, batch_id, expected_provenance=provenance
+    ):
         return BatchResult(**{**result.__dict__, "skipped": True})
 
-    query_ids = cohort["protein_id"].astype(str).tolist()
-    query_fasta = batch_directory / "queries.fasta"
-    query_db = batch_directory / "query-db"
-    result_db = batch_directory / "result-db"
+    attempts = batch_directory / "attempts"
+    attempts.mkdir(parents=True, exist_ok=True)
+    attempt = Path(tempfile.mkdtemp(
+        dir=attempts, prefix=f"{_canonical_sha256(provenance)[:12]}-"
+    ))
+    temp_directory = attempt / "tmp"
+    result = BatchResult(
+        database=database,
+        batch_id=batch_id,
+        converted_tsv=converted_tsv,
+        summary_tsv=summary_tsv,
+        manifest=manifest,
+        temp_directory=temp_directory,
+        skipped=False,
+    )
+    query_fasta = attempt / "queries.fasta"
+    query_db = attempt / "query-db"
+    result_db = attempt / "result-db"
     _atomic_write_fasta(cohort, query_fasta)
     temp_directory.mkdir(parents=True, exist_ok=True)
     converted_tsv.parent.mkdir(parents=True, exist_ok=True)
@@ -350,6 +450,7 @@ def run_query_batch(
         [
             "search", str(query_db), str(target_db), str(result_db),
             str(temp_directory), "--threads", str(threads),
+            "-e", str(thresholds.evalue),
         ],
     )
     run_mmseqs_command(
@@ -371,25 +472,37 @@ def run_query_batch(
         query_ids=query_ids,
         converted_tsv=converted_tsv,
         summary_tsv=summary_tsv,
+        provenance=provenance,
     )
     if reclaim_temp:
         shutil.rmtree(temp_directory)
     return result
 
 
-def _database_is_complete(manifest: Path, source_fasta: Path) -> Optional[Path]:
+def _database_is_complete(
+    manifest: Path,
+    source_fasta: Path,
+    expected_mmseqs: Optional[Mapping[str, Any]] = None,
+) -> Optional[Path]:
     try:
         payload = json.loads(manifest.read_text(encoding="utf-8"))
         source_stat = source_fasta.stat()
         target = Path(payload["target_db"])
         target_stat = target.stat()
         if (
-            payload.get("status") == "complete"
+            payload.get("schema_version") == 2
+            and payload.get("status") == "complete"
+            and isinstance(payload.get("source_sha256"), str)
+            and len(payload["source_sha256"]) == 64
             and payload.get("source_fasta") == str(source_fasta.resolve())
             and payload.get("source_size") == source_stat.st_size
             and payload.get("source_mtime_ns") == source_stat.st_mtime_ns
             and payload.get("target_size") == target_stat.st_size
             and payload.get("target_mtime_ns") == target_stat.st_mtime_ns
+            and (
+                expected_mmseqs is None
+                or payload.get("mmseqs_builder") == dict(expected_mmseqs)
+            )
         ):
             return target
     except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
@@ -405,6 +518,7 @@ def ensure_target_database(
     work_root: Path,
     manifests_root: Path,
     resume: bool,
+    mmseqs_provenance: Optional[Mapping[str, Any]] = None,
 ) -> Path:
     """Create a target database without a persistent prefilter index."""
 
@@ -413,7 +527,9 @@ def ensure_target_database(
         raise FileNotFoundError(source)
     manifest = Path(manifests_root) / "mmseqs" / database / "database.json"
     if resume:
-        completed = _database_is_complete(manifest, source)
+        completed = _database_is_complete(
+            manifest, source, expected_mmseqs=mmseqs_provenance
+        )
         if completed is not None:
             return completed
 
@@ -431,21 +547,41 @@ def ensure_target_database(
         source_stat = source.stat()
         target_stat = target.stat()
         atomic_write_json({
-            "schema_version": 1,
+            "schema_version": 2,
             "status": "complete",
             "database": database,
             "source_fasta": str(source),
             "source_size": source_stat.st_size,
             "source_mtime_ns": source_stat.st_mtime_ns,
+            "source_sha256": _sha256(source),
             "target_db": str(target.resolve()),
             "target_size": target_stat.st_size,
             "target_mtime_ns": target_stat.st_mtime_ns,
             "persistent_prefilter_index": False,
+            "mmseqs_builder": dict(mmseqs_provenance or _mmseqs_provenance(executable)),
         }, manifest)
+
+
         return target
     except Exception:
         # Preserve the explicitly named .build directory for failed-run diagnosis.
         raise
+
+
+def _load_database_provenance(manifest: Path) -> Mapping[str, Any]:
+    payload = json.loads(manifest.read_text(encoding="utf-8"))
+    return {
+        "database": payload["database"],
+        "source_fasta": payload["source_fasta"],
+        "source_size": payload["source_size"],
+        "source_mtime_ns": payload["source_mtime_ns"],
+        "source_sha256": payload["source_sha256"],
+        "target_db": payload["target_db"],
+        "target_size": payload["target_size"],
+        "target_mtime_ns": payload["target_mtime_ns"],
+        "mmseqs_builder": payload["mmseqs_builder"],
+        "manifest_sha256": _canonical_sha256(payload),
+    }
 
 
 def _write_database_summary(results: Sequence[BatchResult], destination: Path) -> pd.DataFrame:
@@ -491,6 +627,7 @@ def run_uniref_searches(
         raise ValueError("batch_size must be greater than zero")
     all_results = []
     database_summaries = {}
+    mmseqs_identity = _mmseqs_provenance(executable)
     for database, source_fasta in (
         ("uniref50", uniref50_fasta),
         ("uniref90", uniref90_fasta),
@@ -502,7 +639,10 @@ def run_uniref_searches(
             work_root=work_root,
             manifests_root=manifests_root,
             resume=resume,
+            mmseqs_provenance=mmseqs_identity,
         )
+        database_manifest = Path(manifests_root) / "mmseqs" / database / "database.json"
+        target_identity = _load_database_provenance(database_manifest)
         database_results = []
         for start in range(0, len(cohort), batch_size):
             batch_id = f"{start // batch_size:05d}"
@@ -519,6 +659,8 @@ def run_uniref_searches(
                 threads=threads,
                 resume=resume,
                 reclaim_temp=reclaim_temp,
+                target_provenance=target_identity,
+                mmseqs_provenance=mmseqs_identity,
             )
             database_results.append(result)
             all_results.append(result)
