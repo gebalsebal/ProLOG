@@ -1,18 +1,21 @@
 {
-  "backend": "pydca.meanfield_dca.MeanFieldDCA",
+  "attestation": ".venv-dca/dca-runtime-attestation.json",
+  "backend": "pydca.meanfield_dca.meanfield_dca.MeanFieldDCA",
   "backend_version": "2ce39539c99d359c21b35cc4a40803abf4573747",
   "biopython_version": "1.81",
   "bootstrap": {
     "nonquery_rows": "sampled with replacement at original nonquery depth",
     "query_row": "fixed once as row zero",
     "rank_stability": "mean pairwise Jaccard of top-L long-range pair sets",
-    "weighting": "pydca sequence weights and scores recomputed per replicate"
+    "weighting": "pydca sequence weights and scores recomputed per replicate",
+    "minimum_replicates": 2
   },
   "environment": ".venv-dca",
   "matplotlib_version": "3.8.4",
   "numba_version": "0.59.1",
   "numpy_version": "1.26.4",
   "pseudocount": 0.5,
+  "pydca_package_sha256": "08001cc00c64de8c24244cfbdf0113b2b756d0945b9354f104fb3ad6c4793e28",
   "python_version": "3.10.20",
   "scipy_version": "1.11.4",
   "sequence_identity": 0.8,

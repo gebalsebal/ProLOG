@@ -3,6 +3,7 @@
 
 import argparse
 import subprocess
+import sys
 from pathlib import Path
 from typing import Optional
 
@@ -11,9 +12,10 @@ import pandas as pd
 from esmfold_experiment.dca import (
     DcaBackendProvenance,
     DcaRunSettings,
-    PYDCA_UPSTREAM_COMMIT,
     PydcaMfDcaAdapter,
+    compact_dca_records,
     run_dca_record,
+    verify_pydca_runtime,
 )
 
 
@@ -23,6 +25,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--structures", type=Path)
     parser.add_argument("--work-root", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument(
+        "--attestation",
+        type=Path,
+        default=Path(sys.prefix) / "dca-runtime-attestation.json",
+    )
     parser.add_argument("--bootstrap-replicates", type=int, default=20)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--resume", action="store_true")
@@ -71,19 +78,22 @@ def main(argv: Optional[list[str]] = None) -> None:
         bootstrap_replicates=args.bootstrap_replicates,
         seed=args.seed,
     )
-    backend_version = PYDCA_UPSTREAM_COMMIT
+    verified_runtime = verify_pydca_runtime(args.attestation)
     adapter = PydcaMfDcaAdapter(
         work_root=args.work_root,
-        version=backend_version,
+        attestation=verified_runtime,
         pseudocount=settings.pseudocount,
         sequence_identity=settings.sequence_identity,
     )
     provenance = DcaBackendProvenance(
         backend=adapter.backend,
-        version=backend_version,
+        version=adapter.version,
+        package_sha256=adapter.package_sha256,
         code_version=_code_version(),
     )
-    for row in msa_depth.sort_values("protein_id").itertuples(index=False):
+    ordered = msa_depth.sort_values("protein_id")
+    ordered_ids = ordered["protein_id"].astype(str).tolist()
+    for row in ordered.itertuples(index=False):
         result = run_dca_record(
             protein_id=str(row.protein_id),
             normalized_msa_path=Path(row.normalized_a3m_path),
@@ -94,8 +104,10 @@ def main(argv: Optional[list[str]] = None) -> None:
             settings=settings,
             provenance=provenance,
             resume=args.resume,
+            compact=False,
         )
         print(f"{row.protein_id}: {result['evolutionary_signal']['status']}")
+    compact_dca_records(args.output, ordered_ids)
 
 
 if __name__ == "__main__":

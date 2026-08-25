@@ -4,15 +4,22 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+import esmfold_experiment.dca as dca_module
 from esmfold_experiment.dca import (
+    DCA_RUNTIME_DEPENDENCIES,
     DcaBackendProvenance,
     DcaRunSettings,
     PydcaMfDcaAdapter,
+    PYDCA_UPSTREAM_COMMIT,
+    VerifiedPydcaRuntime,
     apc_correct,
     bootstrap_rank_stability,
+    compact_dca_records,
+    deterministic_package_sha256,
     eligible_long_range_pairs,
     run_dca_record,
     summarize_dca_signal,
+    verify_pydca_runtime,
 )
 
 
@@ -81,6 +88,9 @@ def test_run_settings_lock_binding_scientific_thresholds() -> None:
         DcaRunSettings(pseudocount=0.4)
     with pytest.raises(ValueError, match="long_range_separation exactly 24"):
         DcaRunSettings(long_range_separation=12)
+    for invalid in (0, 1, 1.5, True):
+        with pytest.raises(ValueError, match="bootstrap_replicates.*integer.*at least 2"):
+            DcaRunSettings(bootstrap_replicates=invalid)
 
 
 def test_bootstrap_recomputes_scores_and_returns_pairwise_top_l_jaccard() -> None:
@@ -135,13 +145,25 @@ class FakeMeanFieldDca:
         return [((0, 1), 1.5)]
 
 
+def _verified_runtime(tmp_path: Path) -> VerifiedPydcaRuntime:
+    return VerifiedPydcaRuntime(
+        backend="pydca.meanfield_dca.meanfield_dca.MeanFieldDCA",
+        version=PYDCA_UPSTREAM_COMMIT,
+        package_sha256="a" * 64,
+        module_root=tmp_path / "site-packages" / "pydca",
+        class_file=tmp_path / "site-packages" / "pydca" / "meanfield_dca.py",
+        attestation_path=tmp_path / "attestation.json",
+        _verification_token=dca_module._VERIFIED_RUNTIME_TOKEN,
+    )
+
+
 def test_pydca_adapter_writes_normalized_fasta_and_returns_symmetric_finite_scores(
     tmp_path: Path,
 ) -> None:
     msa = np.asarray([list("AC"), list("A-")], dtype="U1")
     adapter = PydcaMfDcaAdapter(
         mean_field_dca_class=FakeMeanFieldDca,
-        version="1.24",
+        attestation=_verified_runtime(tmp_path),
         work_root=tmp_path,
     )
 
@@ -160,16 +182,162 @@ def test_pydca_adapter_writes_normalized_fasta_and_returns_symmetric_finite_scor
     assert scores[0, 1] == pytest.approx(1.5)
 
 
-class FakeAdapter:
-    backend = "pydca.meanfield_dca.MeanFieldDCA"
-    version = "1.24"
+@pytest.mark.parametrize("protein_id", ["../../escaped", "/tmp/task7-absolute-escape"])
+def test_adapter_hashes_hostile_protein_ids_and_never_writes_outside_work_root(
+    tmp_path: Path, protein_id: str
+) -> None:
+    work_root = tmp_path / "work"
+    adapter = PydcaMfDcaAdapter(
+        mean_field_dca_class=FakeMeanFieldDca,
+        attestation=_verified_runtime(tmp_path),
+        work_root=work_root,
+    )
 
-    def __init__(self):
+    adapter.score(np.asarray([list("AC"), list("A-")]), run_name=protein_id)
+    alignment = adapter.alignment_path(protein_id)
+
+    alignment.resolve().relative_to(work_root.resolve())
+    assert protein_id not in str(alignment)
+    assert alignment.exists()
+    assert not (tmp_path / "escaped").exists()
+
+
+def _write_attestation_fixture(tmp_path: Path) -> tuple[Path, Path, Path, str]:
+    source_repo = tmp_path / "source"
+    source_package = source_repo / "pydca"
+    installed = tmp_path / "venv" / "lib" / "python3.10" / "site-packages" / "pydca"
+    for root in (source_package, installed):
+        (root / "meanfield_dca").mkdir(parents=True)
+        (root / "__init__.py").write_text("", encoding="utf-8")
+        (root / "meanfield_dca" / "meanfield_dca.py").write_text(
+            "class MeanFieldDCA:\n    pass\n", encoding="utf-8"
+        )
+    package_hash = deterministic_package_sha256(source_package)
+    attestation = tmp_path / "attestation.json"
+    attestation.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "backend": "pydca.meanfield_dca.meanfield_dca.MeanFieldDCA",
+                "source_commit": PYDCA_UPSTREAM_COMMIT,
+                "source_repository": "https://github.com/KIT-MBS/pydca.git",
+                "source_repository_root": str(source_repo),
+                "source_package_sha256": package_hash,
+                "installed_module_root": str(installed),
+                "installed_package_sha256": package_hash,
+                "class_file_relative": "meanfield_dca/meanfield_dca.py",
+                "class_file_sha256": dca_module._sha256(
+                    installed / "meanfield_dca" / "meanfield_dca.py"
+                ),
+                "python_version": "3.10.20",
+                "python_implementation": dca_module.platform.python_implementation(),
+                "dependencies": DCA_RUNTIME_DEPENDENCIES,
+                "installed_distributions": {"fixture": "1.0"},
+                "installed_distributions_sha256": dca_module._canonical_digest(
+                    {"distributions": {"fixture": "1.0"}}
+                ),
+            }
+        ),
+        encoding="utf-8",
+    )
+    return attestation, source_repo, installed, package_hash
+
+
+def test_runtime_attestation_verifies_commit_hash_import_path_and_dependencies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attestation, source_repo, installed, package_hash = _write_attestation_fixture(tmp_path)
+    monkeypatch.setattr(dca_module, "PYDCA_PACKAGE_SHA256", package_hash)
+
+    verified = verify_pydca_runtime(
+        attestation,
+        module_root=installed,
+        class_file=installed / "meanfield_dca" / "meanfield_dca.py",
+        python_version="3.10.20",
+        dependency_versions=DCA_RUNTIME_DEPENDENCIES,
+        installed_distributions={"fixture": "1.0"},
+        git_identity=lambda root: (PYDCA_UPSTREAM_COMMIT, True),
+    )
+
+    assert verified.package_sha256 == package_hash
+    assert verified.version == PYDCA_UPSTREAM_COMMIT
+    assert verified.module_root == installed.resolve()
+    assert source_repo.exists()
+
+
+def test_runtime_attestation_fails_closed_when_absent_tampered_or_wrong_module(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attestation, _, installed, package_hash = _write_attestation_fixture(tmp_path)
+    monkeypatch.setattr(dca_module, "PYDCA_PACKAGE_SHA256", package_hash)
+    kwargs = {
+        "python_version": "3.10.20",
+        "dependency_versions": DCA_RUNTIME_DEPENDENCIES,
+        "installed_distributions": {"fixture": "1.0"},
+        "git_identity": lambda root: (PYDCA_UPSTREAM_COMMIT, True),
+    }
+    with pytest.raises(FileNotFoundError):
+        verify_pydca_runtime(tmp_path / "missing.json", **kwargs)
+
+    with pytest.raises(ValueError, match="dirty or at the wrong commit"):
+        verify_pydca_runtime(
+            attestation,
+            module_root=installed,
+            class_file=installed / "meanfield_dca" / "meanfield_dca.py",
+            git_identity=lambda root: (PYDCA_UPSTREAM_COMMIT, False),
+            python_version="3.10.20",
+            dependency_versions=DCA_RUNTIME_DEPENDENCIES,
+            installed_distributions={"fixture": "1.0"},
+        )
+
+    with pytest.raises(ValueError, match="Python version"):
+        verify_pydca_runtime(
+            attestation,
+            module_root=installed,
+            class_file=installed / "meanfield_dca" / "meanfield_dca.py",
+            python_version="3.10.19",
+            dependency_versions=DCA_RUNTIME_DEPENDENCIES,
+            installed_distributions={"fixture": "1.0"},
+            git_identity=lambda root: (PYDCA_UPSTREAM_COMMIT, True),
+        )
+
+    wrong = tmp_path / "other" / "pydca"
+    wrong.mkdir(parents=True)
+    wrong_class = wrong / "meanfield_dca.py"
+    wrong_class.write_text("class MeanFieldDCA: pass\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="imported pydca module root"):
+        verify_pydca_runtime(
+            attestation, module_root=wrong, class_file=wrong_class, **kwargs
+        )
+
+    (installed / "__init__.py").write_text("# tampered\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="installed pydca package hash"):
+        verify_pydca_runtime(
+            attestation,
+            module_root=installed,
+            class_file=installed / "meanfield_dca" / "meanfield_dca.py",
+            **kwargs,
+        )
+
+
+class FakeAdapter:
+    def __init__(self, tmp_path: Path):
         self.calls = 0
+        self.work_root = tmp_path / "backend-work"
+        self.runtime = _verified_runtime(tmp_path)
+        self.backend = self.runtime.backend
+        self.version = self.runtime.version
+        self.package_sha256 = self.runtime.package_sha256
+        self.pseudocount = 0.5
+        self.sequence_identity = 0.8
 
     def score(self, msa: np.ndarray, *, run_name: str) -> np.ndarray:
         self.calls += 1
         return _scores(msa.shape[1])
+
+    def alignment_path(self, run_name: str) -> Path:
+        digest = dca_module._run_key_digest(run_name)
+        return self.work_root / digest[:2] / digest / "normalized_msa.fasta"
 
 
 def test_atomic_record_separates_evolutionary_signal_from_structure_baseline_and_ood(
@@ -187,7 +355,7 @@ def test_atomic_record_separates_evolutionary_signal_from_structure_baseline_and
     truth_path = tmp_path / "p1.npz"
     np.savez(truth_path, contacts=contacts, valid_mask=valid)
     output = tmp_path / "dca.jsonl"
-    adapter = FakeAdapter()
+    adapter = FakeAdapter(tmp_path)
 
     row = run_dca_record(
         protein_id="p1",
@@ -196,10 +364,11 @@ def test_atomic_record_separates_evolutionary_signal_from_structure_baseline_and
         structure_truth_path=truth_path,
         output_path=output,
         adapter=adapter,
-        settings=DcaRunSettings(bootstrap_replicates=0, seed=11),
+        settings=DcaRunSettings(bootstrap_replicates=2, seed=11),
         provenance=DcaBackendProvenance(
             backend=adapter.backend,
             version=adapter.version,
+            package_sha256=adapter.package_sha256,
             code_version="test-v1",
         ),
         resume=False,
@@ -219,6 +388,11 @@ def test_atomic_record_separates_evolutionary_signal_from_structure_baseline_and
     assert row["baseline_contact"]["structure_truth_sha256"]
     assert not any("ood" in key.lower() for key in row)
     assert not any("precision" in key.lower() for key in row["evolutionary_signal"])
+    assert np.isfinite(row["evolutionary_signal"]["bootstrap_top_l_jaccard"])
+    assert row["execution_provenance"]["backend_alignment_key_sha256"] == (
+        dca_module._run_key_digest("p1")
+    )
+    assert "p1" not in row["execution_provenance"]["backend_alignment_path"]
     persisted = [json.loads(line) for line in output.read_text().splitlines()]
     assert persisted == [row]
 
@@ -229,12 +403,14 @@ def test_atomic_record_separates_evolutionary_signal_from_structure_baseline_and
         structure_truth_path=truth_path,
         output_path=output,
         adapter=adapter,
-        settings=DcaRunSettings(bootstrap_replicates=0, seed=11),
-        provenance=DcaBackendProvenance(adapter.backend, adapter.version, "test-v1"),
+        settings=DcaRunSettings(bootstrap_replicates=2, seed=11),
+        provenance=DcaBackendProvenance(
+            adapter.backend, adapter.version, adapter.package_sha256, "test-v1"
+        ),
         resume=True,
     )
     assert resumed == row
-    assert adapter.calls == 1
+    assert adapter.calls == 3
     assert set(row["resume_inputs"]) >= {
         "protein_id",
         "normalized_msa_sha256",
@@ -242,6 +418,7 @@ def test_atomic_record_separates_evolutionary_signal_from_structure_baseline_and
         "structure_truth_sha256",
         "backend",
         "backend_version",
+        "backend_package_sha256",
         "pseudocount",
         "sequence_identity",
         "bootstrap_seed",
@@ -263,7 +440,7 @@ def test_atomic_record_does_not_run_backend_or_fabricate_baseline_when_shallow(
     valid = np.ones((26, 26), dtype=bool)
     truth_path = tmp_path / "shallow.npz"
     np.savez(truth_path, contacts=contacts, valid_mask=valid)
-    adapter = FakeAdapter()
+    adapter = FakeAdapter(tmp_path)
 
     row = run_dca_record(
         protein_id="shallow",
@@ -273,7 +450,9 @@ def test_atomic_record_does_not_run_backend_or_fabricate_baseline_when_shallow(
         output_path=tmp_path / "dca.jsonl",
         adapter=adapter,
         settings=DcaRunSettings(bootstrap_replicates=10, seed=11),
-        provenance=DcaBackendProvenance(adapter.backend, adapter.version, "test-v1"),
+        provenance=DcaBackendProvenance(
+            adapter.backend, adapter.version, adapter.package_sha256, "test-v1"
+        ),
         resume=False,
     )
 
@@ -282,3 +461,69 @@ def test_atomic_record_does_not_run_backend_or_fabricate_baseline_when_shallow(
     assert row["evolutionary_signal"]["bootstrap_top_l_jaccard"] is None
     assert row["baseline_contact"]["status"] == "dca_insufficient_depth"
     assert row["baseline_contact"]["long_range_precision_at_l"] is None
+
+
+def test_runner_rejects_backend_provenance_that_disagrees_with_attestation(
+    tmp_path: Path,
+) -> None:
+    msa = _msa()
+    msa_path = tmp_path / "p1.a3m"
+    msa_path.write_text(
+        "".join(f">s{i}\n{''.join(row)}\n" for i, row in enumerate(msa)),
+        encoding="utf-8",
+    )
+    adapter = FakeAdapter(tmp_path)
+
+    with pytest.raises(ValueError, match="backend provenance does not match"):
+        run_dca_record(
+            protein_id="p1",
+            normalized_msa_path=msa_path,
+            neff=40.0,
+            structure_truth_path=None,
+            output_path=tmp_path / "dca.jsonl",
+            adapter=adapter,
+            settings=DcaRunSettings(bootstrap_replicates=2),
+            provenance=DcaBackendProvenance(
+                adapter.backend, "wrong", adapter.package_sha256, "test-v1"
+            ),
+            resume=False,
+        )
+
+
+def test_compaction_exports_only_exact_expected_cohort_and_leaves_stale_records_inert(
+    tmp_path: Path,
+) -> None:
+    output = tmp_path / "dca.jsonl"
+    adapter = FakeAdapter(tmp_path)
+    provenance = DcaBackendProvenance(
+        adapter.backend, adapter.version, adapter.package_sha256, "test-v1"
+    )
+    for protein_id in ("p1", "p2"):
+        msa_path = tmp_path / f"{protein_id}.a3m"
+        msa = _msa()
+        msa_path.write_text(
+            "".join(f">s{i}\n{''.join(row)}\n" for i, row in enumerate(msa)),
+            encoding="utf-8",
+        )
+        run_dca_record(
+            protein_id=protein_id,
+            normalized_msa_path=msa_path,
+            neff=40.0,
+            structure_truth_path=None,
+            output_path=output,
+            adapter=adapter,
+            settings=DcaRunSettings(bootstrap_replicates=2),
+            provenance=provenance,
+            resume=False,
+            compact=False,
+        )
+
+    rows = compact_dca_records(output, ["p1"])
+
+    assert [row["protein_id"] for row in rows] == ["p1"]
+    assert [json.loads(line)["protein_id"] for line in output.read_text().splitlines()] == [
+        "p1"
+    ]
+    manifest = json.loads(output.with_suffix(".manifest.json").read_text())
+    assert manifest["ordered_protein_ids"] == ["p1"]
+    assert manifest["input_digest"]
