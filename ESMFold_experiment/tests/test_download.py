@@ -336,6 +336,58 @@ def test_append_jsonl_atomic_preserves_manifest_when_replace_is_interrupted(
     assert list(tmp_path.glob(".*.tmp")) == []
 
 
+def test_append_jsonl_atomic_serializes_concurrent_complete_transactions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest = tmp_path / "downloads.jsonl"
+    manifest.write_text('{"run": "previous"}\n', encoding="utf-8")
+    real_read_text = Path.read_text
+    first_read = threading.Event()
+    second_read = threading.Event()
+    read_guard = threading.Lock()
+    read_count = 0
+
+    def coordinated_read(path: Path, *args: object, **kwargs: object) -> str:
+        nonlocal read_count
+        text = real_read_text(path, *args, **kwargs)
+        if path == manifest:
+            with read_guard:
+                read_count += 1
+                current_read = read_count
+            if current_read == 1:
+                first_read.set()
+                second_read.wait(timeout=0.25)
+            elif current_read == 2:
+                second_read.set()
+        return text
+
+    monkeypatch.setattr(Path, "read_text", coordinated_read)
+    errors = []
+
+    def append(run: str) -> None:
+        try:
+            append_jsonl_atomic(manifest, [{"run": run}])
+        except BaseException as error:
+            errors.append(error)
+
+    alpha = threading.Thread(target=append, args=("alpha",))
+    beta = threading.Thread(target=append, args=("beta",))
+    alpha.start()
+    assert first_read.wait(timeout=1.0)
+    beta.start()
+    alpha.join(timeout=2.0)
+    beta.join(timeout=2.0)
+
+    assert not alpha.is_alive()
+    assert not beta.is_alive()
+    assert errors == []
+    assert [json.loads(line) for line in manifest.read_text().splitlines()] == [
+        {"run": "previous"},
+        {"run": "alpha"},
+        {"run": "beta"},
+    ]
+
+
 def test_stream_extract_hashes_complete_archive_without_materializing_it(
     tmp_path: Path,
 ) -> None:

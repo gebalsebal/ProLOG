@@ -1,6 +1,7 @@
 """Resumable downloads and transactional selective archive extraction."""
 
 import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -331,7 +332,7 @@ def extract_members_atomic(
     return records
 
 
-def append_jsonl_atomic(
+def _append_jsonl_atomic_locked(
     path: Path, records: Iterable[Mapping[str, Any]]
 ) -> None:
     """Append complete JSON records through a validated atomic rewrite."""
@@ -374,10 +375,33 @@ def append_jsonl_atomic(
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, manifest)
+        directory = os.open(
+            manifest.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        )
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
         temporary = None
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+
+
+def append_jsonl_atomic(
+    path: Path, records: Iterable[Mapping[str, Any]]
+) -> None:
+    """Atomically append JSONL records under a stable cross-process lock."""
+
+    manifest = Path(path)
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = manifest.with_name(f".{manifest.name}.lock")
+    with lock_path.open("a+b") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            _append_jsonl_atomic_locked(manifest, records)
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
 class _HashingReader:
