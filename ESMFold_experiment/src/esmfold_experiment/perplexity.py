@@ -26,6 +26,14 @@ def _as_numpy(value: Any) -> np.ndarray:
     return np.asarray(on_cpu)
 
 
+def _cpu_scalar(value: Any) -> Any:
+    detached = value.detach() if hasattr(value, "detach") else value
+    on_cpu = detached.cpu() if hasattr(detached, "cpu") else detached
+    if not hasattr(on_cpu, "item"):
+        raise ValueError("tensor scalar must expose item()")
+    return on_cpu.item()
+
+
 def _model_token_index(model: Any, name: str) -> int:
     owner = model if hasattr(model, name) else getattr(model, "alphabet", None)
     value = getattr(owner, name, None) if owner is not None else None
@@ -59,10 +67,11 @@ def _masked_batch(base_tokens: Any, token_array: np.ndarray, positions: list[int
     if isinstance(base_tokens, np.ndarray):
         batch = np.repeat(token_array, len(positions), axis=0)
     else:
+        source = base_tokens.clone()
         try:
-            batch = base_tokens.repeat((len(positions), 1))
+            batch = source.repeat((len(positions), 1))
         except TypeError:
-            batch = base_tokens.repeat(len(positions), 1)
+            batch = source.repeat(len(positions), 1)
     for row, position in enumerate(positions):
         batch[row, position] = mask_idx
     return batch
@@ -77,28 +86,31 @@ def _target_log_probabilities(
     expected_prefix = (len(positions), original_tokens.shape[1])
     if len(shape) != 3 or shape[:2] != expected_prefix or shape[2] <= 0:
         raise ValueError("model logits must have shape (batch, token_count, vocabulary_size)")
-    logits_array = _as_numpy(logits)
-    if not np.issubdtype(logits_array.dtype, np.number) or not np.isfinite(logits_array).all():
-        raise ValueError("model logits must contain only finite numeric values")
     vocabulary_size = shape[2]
     token_ids = [int(original_tokens[0, position]) for position in positions]
     if any(token < 0 or token >= vocabulary_size for token in token_ids):
         raise ValueError("original token ID is outside the model vocabulary")
 
-    if hasattr(logits, "log_softmax"):
-        log_probabilities = logits.log_softmax(dim=-1)
-        values = [
-            float(_as_numpy(log_probabilities[row, position, token]).item())
-            for row, (position, token) in enumerate(zip(positions, token_ids))
-        ]
-    else:
-        maxima = np.max(logits_array, axis=-1, keepdims=True)
-        shifted = logits_array - maxima
+    if isinstance(logits, np.ndarray):
+        if not np.issubdtype(logits.dtype, np.number) or not np.isfinite(logits).all():
+            raise ValueError("model logits must contain only finite numeric values")
+        maxima = np.max(logits, axis=-1, keepdims=True)
+        shifted = logits - maxima
         log_normalizers = np.log(np.sum(np.exp(shifted), axis=-1))
         values = [
             float(shifted[row, position, token] - log_normalizers[row, position])
             for row, (position, token) in enumerate(zip(positions, token_ids))
         ]
+    elif hasattr(logits, "isfinite") and hasattr(logits, "log_softmax"):
+        if not bool(_cpu_scalar(logits.isfinite().all())):
+            raise ValueError("model logits must contain only finite numeric values")
+        log_probabilities = logits.log_softmax(dim=-1)
+        values = [
+            float(_cpu_scalar(log_probabilities[row, position, token]))
+            for row, (position, token) in enumerate(zip(positions, token_ids))
+        ]
+    else:
+        raise ValueError("model logits must be a NumPy array or tensor-like object")
     if not np.isfinite(values).all():
         raise ValueError("gathered token log-probabilities must be finite")
     return values
@@ -154,10 +166,19 @@ def masked_pseudo_perplexity(
             _target_log_probabilities(output["logits"], batch_positions, token_array)
         )
 
-    total_nll = float(math.fsum(-value for value in gathered_log_probabilities))
+    try:
+        total_nll = float(math.fsum(-value for value in gathered_log_probabilities))
+    except (OverflowError, ValueError) as error:
+        raise ValueError("total NLL must be finite") from error
+    if not math.isfinite(total_nll):
+        raise ValueError("total NLL must be finite")
     mean_nll = total_nll / len(positions)
+    if not math.isfinite(mean_nll):
+        raise ValueError("mean NLL must be finite")
     try:
         pseudo_perplexity = float(math.exp(mean_nll))
-    except OverflowError:
-        pseudo_perplexity = float("inf")
+    except OverflowError as error:
+        raise ValueError("pseudo-perplexity must be finite") from error
+    if not math.isfinite(pseudo_perplexity):
+        raise ValueError("pseudo-perplexity must be finite")
     return PerplexityMetric(total_nll, len(positions), pseudo_perplexity, "ok")
