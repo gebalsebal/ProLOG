@@ -14,6 +14,7 @@ import pytest
 
 from esmfold_experiment.pipeline import (
     STAGE_NAMES,
+    _git_provenance,
     build_stages,
     render_argv,
     required_paths_for_range,
@@ -236,6 +237,81 @@ def test_completed_manifest_records_reproducible_provenance(tmp_path: Path):
     assert all(len(record["sha256"]) == 64 for record in payload["outputs"])
 
 
+def _initialize_git_repository(root: Path) -> str:
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    subprocess.run(["git", "-C", str(root), "add", "."], check=True)
+    subprocess.run(
+        [
+            "git", "-C", str(root),
+            "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "commit", "-q", "-m", "fixture",
+        ],
+        check=True,
+    )
+    return subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "HEAD"],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+
+def test_git_provenance_ignores_only_configured_runtime_roots(tmp_path: Path):
+    repo = tmp_path / "repo"
+    manifests = repo / "runtime/manifests"
+    results = repo / "runtime/results"
+    external = tmp_path / "nas/results"
+    manifests.mkdir(parents=True)
+    results.mkdir(parents=True)
+    external.mkdir(parents=True)
+    (repo / "source.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (manifests / "tracked.json").write_text("{}\n", encoding="utf-8")
+    (results / "tracked.tsv").write_text("id\n", encoding="utf-8")
+    revision = _initialize_git_repository(repo)
+
+    (manifests / "tracked.json").write_text('{"status":"complete"}\n', encoding="utf-8")
+    (results / "untracked.tsv").write_text("id\np1\n", encoding="utf-8")
+    assert _git_provenance(repo, (manifests, results, external)) == {
+        "revision": revision, "dirty": False,
+    }
+    assert _git_provenance(repo, (repo,))["dirty"] is True
+
+    (repo / "source.py").write_text("VALUE = 2\n", encoding="utf-8")
+    assert _git_provenance(repo, (manifests, results, external))["dirty"] is True
+    (repo / "source.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (repo / "unrelated.py").write_text("VALUE = 3\n", encoding="utf-8")
+    assert _git_provenance(repo, (manifests, results, external))["dirty"] is True
+
+
+def test_stage_and_preflight_share_runtime_exclusion_policy(tmp_path: Path):
+    config = _write_config(tmp_path)
+    _install_fake_runtimes(tmp_path)
+    (tmp_path / "source.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _initialize_git_repository(tmp_path)
+    (tmp_path / "results/runtime.txt").parent.mkdir(parents=True)
+    (tmp_path / "results/runtime.txt").write_text("generated\n", encoding="utf-8")
+
+    assert run_preflight(
+        config, project_root=tmp_path,
+        from_stage="download-trrosetta", to_stage="download-uniref",
+        command_runner=_successful_probe,
+    ) == 0
+    preflight = json.loads((tmp_path / "manifests/preflight.json").read_text())
+    assert preflight["git"]["dirty"] is False
+
+    def complete(_argv):
+        tables = tmp_path / "data/work/trrosetta/tables"
+        tables.mkdir(parents=True)
+        for name in ("proteins.tsv", "structures.tsv", "msa_depth.tsv"):
+            (tables / name).write_text(
+                "protein_id\tstatus\tfailure_reason\np1\tok\t\n", encoding="utf-8"
+            )
+        return subprocess.CompletedProcess(_argv, 0)
+
+    assert run_pipeline(
+        config, project_root=tmp_path, from_stage="prepare", to_stage="prepare",
+        command_runner=complete, run_preflight_checks=False,
+    ) == 0
+    stage = json.loads((tmp_path / "manifests/stages/prepare.json").read_text())
+    assert stage["git"]["dirty"] is False
 
 def _install_fake_runtimes(root: Path) -> None:
     for relative in (

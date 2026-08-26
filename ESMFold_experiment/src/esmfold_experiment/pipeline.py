@@ -256,16 +256,38 @@ def render_argv(argv: Sequence[str]) -> str:
     return shlex.join([str(value) for value in argv])
 
 
-def _git_provenance(root: Path) -> Mapping[str, Any]:
+def _git_provenance(
+    root: Path,
+    runtime_roots: Sequence[Path] = (),
+) -> Mapping[str, Any]:
     try:
+        repository_root = Path(subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--show-toplevel"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()).resolve()
         revision = subprocess.run(
-            ["git", "-C", str(root), "rev-parse", "HEAD"],
+            ["git", "-C", str(repository_root), "rev-parse", "HEAD"],
             check=True,
             capture_output=True,
             text=True,
         ).stdout.strip()
+        status_argv = [
+            "git", "-C", str(repository_root), "status",
+            "--porcelain=v1", "-z", "--untracked-files=all", "--", ".",
+        ]
+        for runtime_root in runtime_roots:
+            try:
+                relative = Path(runtime_root).expanduser().resolve().relative_to(
+                    repository_root
+                )
+            except ValueError:
+                continue
+            if relative != Path("."):
+                status_argv.append(f":(exclude,top){relative.as_posix()}")
         dirty = bool(subprocess.run(
-            ["git", "-C", str(root), "status", "--porcelain"],
+            status_argv,
             check=True,
             capture_output=True,
             text=True,
@@ -370,6 +392,7 @@ def _manifest_base(
     dry_run: bool,
     started_at: str,
     root: Path,
+    runtime_roots: Sequence[Path],
 ) -> dict[str, Any]:
     return {
         "schema_version": 1,
@@ -384,7 +407,7 @@ def _manifest_base(
         "exit_code": None,
         "resume": resume,
         "dry_run": dry_run,
-        "git": dict(_git_provenance(root)),
+        "git": dict(_git_provenance(root, runtime_roots)),
         "software": {"python": stage.interpreter},
         "outputs": [],
     }
@@ -813,7 +836,10 @@ def run_preflight(
         "checks": checks,
         "software": software,
         "hardware": hardware,
-        "git": dict(_git_provenance(root)),
+        "git": dict(_git_provenance(
+            root,
+            (config.paths.results_root, config.paths.manifests_root),
+        )),
     }
     atomic_write_json(payload, config.paths.manifests_root / "preflight.json")
     return 0 if status == "ok" else 1
@@ -909,6 +935,7 @@ def run_pipeline(
         payload = _manifest_base(
             stage, config_file, resume=resume, dry_run=dry_run,
             started_at=started, root=root,
+            runtime_roots=(config.paths.results_root, config.paths.manifests_root),
         )
         atomic_write_json(payload, manifest_path)
         try:
