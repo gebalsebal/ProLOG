@@ -361,7 +361,54 @@ def test_run_uniref_searches_completes_uniref50_before_uniref90(tmp_path: Path) 
     assert uniref50_last < uniref90_first
 
 
-def test_run_mmseqs_cli_uses_typed_config_and_writes_final_table(tmp_path: Path) -> None:
+def test_run_single_uniref_database_never_executes_the_other_database(tmp_path: Path) -> None:
+    from esmfold_experiment.mmseqs import run_uniref_database
+
+    executable = tmp_path / "mmseqs"
+    log = tmp_path / "calls.json"
+    _fake_mmseqs(executable, log)
+    fasta50 = tmp_path / "uniref50.fasta"
+    fasta50.write_text(">t50\nACDEFGHIK\n", encoding="utf-8")
+    results = run_uniref_database(
+        executable=executable, database="uniref50",
+        cohort=pd.DataFrame([{"protein_id": "q1", "sequence": "ACDEFGHIK"}]),
+        source_fasta=fasta50, work_root=tmp_path / "work",
+        manifests_root=tmp_path / "manifests", thresholds=THRESHOLDS,
+        batch_size=1, threads=1, resume=False, reclaim_temp=True,
+    )
+    assert [result.database for result in results] == ["uniref50"]
+    assert (tmp_path / "work/mmseqs/uniref50/summary.tsv").is_file()
+    assert not (tmp_path / "work/mmseqs/uniref90").exists()
+    assert "uniref90" not in json.dumps(json.loads(log.read_text()))
+
+
+def test_proxy_summary_is_published_only_when_both_database_summaries_exist(
+    tmp_path: Path,
+) -> None:
+    from esmfold_experiment.mmseqs import publish_proxy_ood_summary
+
+    summary50 = tmp_path / "work/mmseqs/uniref50/summary.tsv"
+    summary90 = tmp_path / "work/mmseqs/uniref90/summary.tsv"
+    output = tmp_path / "results/mmseqs_similarity.tsv"
+    summary50.parent.mkdir(parents=True)
+    pd.DataFrame([{
+        "query": "q1", "status": "hit", "max_identity_primary": 0.4,
+        "max_identity_all": 0.4, "hit_count": 1,
+    }]).to_csv(summary50, sep="\t", index=False)
+    with pytest.raises(FileNotFoundError):
+        publish_proxy_ood_summary(summary50, summary90, 0.3, output)
+    assert not output.exists()
+    summary90.parent.mkdir(parents=True)
+    pd.DataFrame([{
+        "query": "q1", "status": "no_valid_hit", "max_identity_primary": None,
+        "max_identity_all": None, "hit_count": 0,
+    }]).to_csv(summary90, sep="\t", index=False)
+    publish_proxy_ood_summary(summary50, summary90, 0.3, output)
+    assert output.is_file()
+    assert not bool(pd.read_csv(output, sep="\t").loc[0, "strict_proxy_ood"])
+
+
+def test_run_mmseqs_cli_runs_databases_as_independent_stages(tmp_path: Path) -> None:
     project = Path(__file__).parents[1]
     executable = tmp_path / "mmseqs"
     _fake_mmseqs(executable, tmp_path / "calls.json")
@@ -398,15 +445,21 @@ mmseqs:
   reclaim_temp: true
 """, encoding="utf-8")
 
-    result = subprocess.run(
-        [sys.executable, "scripts/run_mmseqs.py", "--config", str(config), "--proteins", str(proteins)],
-        cwd=project,
-        capture_output=True,
-        text=True,
+    first = subprocess.run(
+        [sys.executable, "scripts/run_mmseqs.py", "--config", str(config),
+         "--proteins", str(proteins), "--database", "uniref50"],
+        cwd=project, capture_output=True, text=True,
     )
-
-    assert result.returncode == 0, result.stderr
+    assert first.returncode == 0, first.stderr
     final = tmp_path / "results" / "final" / "mmseqs_similarity.tsv"
+    assert not final.exists()
+    second = subprocess.run(
+        [sys.executable, "scripts/run_mmseqs.py", "--config", str(config),
+         "--proteins", str(proteins), "--database", "uniref90",
+         "--output", str(final)],
+        cwd=project, capture_output=True, text=True,
+    )
+    assert second.returncode == 0, second.stderr
     assert final.is_file()
     table = pd.read_csv(final, sep="\t")
     assert not bool(table.loc[0, "strict_proxy_ood"])

@@ -9,7 +9,11 @@ import pandas as pd
 
 from esmfold_experiment.config import load_config
 from esmfold_experiment.io import require_free_space
-from esmfold_experiment.mmseqs import SimilarityThresholds, run_uniref_searches
+from esmfold_experiment.mmseqs import (
+    SimilarityThresholds,
+    publish_proxy_ood_summary,
+    run_uniref_database,
+)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -18,6 +22,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--proteins", required=True, type=Path)
     parser.add_argument("--uniref50-fasta", type=Path)
     parser.add_argument("--uniref90-fasta", type=Path)
+    parser.add_argument("--database", required=True, choices=("uniref50", "uniref90"))
     parser.add_argument("--mmseqs", type=Path)
     parser.add_argument("--batch-size", type=int)
     parser.add_argument("--threads", type=int)
@@ -51,12 +56,15 @@ def main(argv: Optional[list[str]] = None) -> None:
         primary_coverage=config.thresholds.query_coverage,
         evalue=config.thresholds.e_value,
     )
-    output = args.output or config.paths.results_root / "final" / "mmseqs_similarity.tsv"
-    results = run_uniref_searches(
+    source_override = (
+        args.uniref50_fasta if args.database == "uniref50"
+        else args.uniref90_fasta
+    )
+    results = run_uniref_database(
         executable=executable,
+        database=args.database,
         cohort=proteins,
-        uniref50_fasta=args.uniref50_fasta or _default_fasta(raw_root, "uniref50"),
-        uniref90_fasta=args.uniref90_fasta or _default_fasta(raw_root, "uniref90"),
+        source_fasta=source_override or _default_fasta(raw_root, args.database),
         work_root=work_root,
         manifests_root=config.paths.manifests_root,
         thresholds=thresholds,
@@ -64,11 +72,18 @@ def main(argv: Optional[list[str]] = None) -> None:
         threads=(args.threads if args.threads is not None else config.mmseqs.threads),
         resume=args.resume,
         reclaim_temp=config.mmseqs.reclaim_temp and not args.keep_temp,
-        final_summary_path=output,
     )
+    if args.database == "uniref90":
+        output = args.output or config.paths.results_root / "final" / "mmseqs_similarity.tsv"
+        publish_proxy_ood_summary(
+            work_root / "mmseqs" / "uniref50" / "summary.tsv",
+            work_root / "mmseqs" / "uniref90" / "summary.tsv",
+            thresholds.identity,
+            output,
+        )
     completed = sum(not result.skipped for result in results)
     skipped = sum(result.skipped for result in results)
-    print(f"MMseqs batches: {completed} completed, {skipped} resumed; output={output}")
+    print(f"{args.database}: {completed} completed, {skipped} resumed")
 
 
 if __name__ == "__main__":

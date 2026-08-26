@@ -765,6 +765,75 @@ def _write_ood_summary(
     atomic_write_tsv(combined, destination)
 
 
+def run_uniref_database(
+    *,
+    executable: Path,
+    database: str,
+    cohort: pd.DataFrame,
+    source_fasta: Path,
+    work_root: Path,
+    manifests_root: Path,
+    thresholds: SimilarityThresholds,
+    batch_size: int,
+    threads: int,
+    resume: bool,
+    reclaim_temp: bool,
+) -> Sequence[BatchResult]:
+    """Build, search, and summarize exactly one UniRef database."""
+
+    if database not in {"uniref50", "uniref90"}:
+        raise ValueError("database must be uniref50 or uniref90")
+    if batch_size <= 0:
+        raise ValueError("batch_size must be greater than zero")
+    mmseqs_identity = _mmseqs_provenance(executable)
+    source_identity = _source_identity(source_fasta, manifests_root)
+    target_identity = ensure_target_database(
+        executable=executable,
+        database=database,
+        source_identity=source_identity,
+        work_root=work_root,
+        manifests_root=manifests_root,
+        resume=resume,
+        mmseqs_provenance=mmseqs_identity,
+    )
+    results = []
+    for start in range(0, len(cohort), batch_size):
+        batch_id = f"{start // batch_size:05d}"
+        batch = cohort.iloc[start : start + batch_size].copy()
+        results.append(run_query_batch(
+            executable=executable,
+            database=database,
+            batch_id=batch_id,
+            cohort=batch,
+            target_db=target_identity.target_db,
+            work_root=work_root,
+            manifests_root=manifests_root,
+            thresholds=thresholds,
+            threads=threads,
+            resume=resume,
+            reclaim_temp=reclaim_temp,
+            target_provenance=target_identity.batch_provenance(),
+            mmseqs_provenance=mmseqs_identity,
+        ))
+    _write_database_summary(
+        results, Path(work_root) / "mmseqs" / database / "summary.tsv"
+    )
+    return results
+
+
+def publish_proxy_ood_summary(
+    uniref50_summary: Path,
+    uniref90_summary: Path,
+    identity_threshold: float,
+    destination: Path,
+) -> None:
+    """Atomically publish the combined proxy-OOD table after both inputs exist."""
+
+    summary50 = pd.read_csv(Path(uniref50_summary), sep="\t")
+    summary90 = pd.read_csv(Path(uniref90_summary), sep="\t")
+    _write_ood_summary(summary50, summary90, identity_threshold, destination)
+
+
 def run_uniref_searches(
     *,
     executable: Path,
