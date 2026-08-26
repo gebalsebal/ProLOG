@@ -8,7 +8,18 @@ from typing import Optional
 
 import pandas as pd
 
-from esmfold_experiment.analysis import run_analysis
+from esmfold_experiment.analysis import EXPECTED_ESM2_MODELS, run_analysis
+
+
+class _ModelAction(argparse.Action):
+    def __call__(self, parser, namespace, value, option_string=None):
+        selected = getattr(namespace, self.dest, None)
+        if selected is self.default:
+            selected = []
+        else:
+            selected = list(selected or [])
+        selected.append(value)
+        setattr(namespace, self.dest, selected)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -20,7 +31,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--esm2-results", required=True, type=Path)
     parser.add_argument("--dca-results", required=True, type=Path)
     parser.add_argument("--output-dir", required=True, type=Path)
-    parser.add_argument("--model", action="append", dest="models")
+    parser.add_argument(
+        "--model", action=_ModelAction, dest="models",
+        default=list(EXPECTED_ESM2_MODELS),
+    )
     parser.add_argument("--bootstrap-replicates", type=int, default=2000)
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--minimum-stratum-size", type=int, default=20)

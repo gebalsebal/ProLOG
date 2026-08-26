@@ -72,14 +72,19 @@ def test_merge_rejects_duplicate_primary_and_pair_keys():
 def test_merge_preserves_expected_protein_model_rows_and_missingness():
     protein_metrics, model_pairs = merge_analysis_inputs(*_inputs())
     assert protein_metrics["protein_id"].tolist() == ["p1", "p2", "p3"]
-    assert model_pairs["protein_id"].tolist() == ["p1", "p2", "p3"]
-    missing = model_pairs.loc[model_pairs.protein_id == "p3"].iloc[0]
+    assert model_pairs["protein_id"].tolist() == [
+        "p1", "p1", "p2", "p2", "p3", "p3",
+    ]
+    missing = model_pairs.loc[
+        (model_pairs.protein_id == "p3")
+        & (model_pairs.model_name == "esm2_t30_150M_UR50D")
+    ].iloc[0]
     assert missing["model_name"] == "esm2_t30_150M_UR50D"
     assert missing["status"] == "missing_esm2_result"
     assert "missing" in missing["failure_reason"]
     assert pd.isna(missing["pseudo_perplexity"])
     assert model_pairs.loc[0, "sequence_ood"] == True
-    assert "700M" not in "\t".join(model_pairs.astype(str).stack().tolist())
+    assert not model_pairs["model_name"].str.contains("700M").any()
 
 
 def test_bootstrap_associations_are_reproducible_and_report_complete_case_n():

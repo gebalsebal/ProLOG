@@ -23,6 +23,10 @@ SIGNAL_FEATURES = (
     "dca_rank_stability",
 )
 ROBUST_Z_SCALE = 0.6744897501960817
+EXPECTED_ESM2_MODELS = (
+    "esm2_t30_150M_UR50D",
+    "esm2_t33_650M_UR50D",
+)
 
 
 def _require_columns(frame: pd.DataFrame, columns: Iterable[str], name: str) -> None:
@@ -186,14 +190,21 @@ def merge_analysis_inputs(
     else:
         base["sequence_ood"] = pd.Series(pd.NA, index=base.index, dtype="boolean")
 
-    models = tuple(
-        expected_models
-        or sorted(esm2["model_name"].dropna().astype(str).unique())
+    models = (
+        EXPECTED_ESM2_MODELS
+        if expected_models is None else tuple(expected_models)
     )
+    observed_models = set(
+        esm2["model_name"].dropna().astype(str).unique()
+    )
+    unsupported_models = (
+        set(models) | observed_models
+    ).difference(EXPECTED_ESM2_MODELS)
+    if unsupported_models:
+        names = ", ".join(sorted(unsupported_models))
+        raise ValueError(f"unsupported ESM-2 model_name: {names}")
     if not models:
-        raise ValueError("at least one exact ESM-2 model_name is required")
-    if any("700M" in model for model in models):
-        raise ValueError("machine model_name must be an exact released checkpoint")
+        raise ValueError("at least one supported ESM-2 model_name is required")
     expected = pd.MultiIndex.from_product(
         [base["protein_id"].tolist(), models],
         names=["protein_id", "model_name"],
@@ -300,17 +311,20 @@ def _length_bins(values: pd.Series) -> pd.Series:
     )
 
 
-def robust_z_within_length_bins(
+def _robust_z_details_within_length_bins(
     frame: pd.DataFrame, value_column: str
-) -> pd.Series:
-    """Modified z-score within fixed bins; a finite zero-MAD group maps to zero."""
-
+) -> pd.DataFrame:
     _require_columns(
         frame, ["sequence_length", value_column], "ranking input"
     )
     values = pd.to_numeric(frame[value_column], errors="coerce")
     groups = _length_bins(frame["sequence_length"])
-    result = pd.Series(np.nan, index=frame.index, dtype=float)
+    result = pd.DataFrame({
+        "z": pd.Series(np.nan, index=frame.index, dtype=float),
+        "median": pd.Series(np.nan, index=frame.index, dtype=float),
+        "mad": pd.Series(np.nan, index=frame.index, dtype=float),
+        "zero_mad": pd.Series(False, index=frame.index, dtype=bool),
+    })
     for group in groups.dropna().unique():
         index = frame.index[groups == group]
         valid = values.loc[index].dropna()
@@ -318,11 +332,32 @@ def robust_z_within_length_bins(
             continue
         median = float(valid.median())
         mad = float((valid - median).abs().median())
-        result.loc[valid.index] = (
+        result.loc[index, ["median", "mad"]] = (median, mad)
+        result.loc[index, "zero_mad"] = mad == 0.0
+        result.loc[valid.index, "z"] = (
             0.0 if mad == 0.0
             else ROBUST_Z_SCALE * (valid - median) / mad
         )
     return result
+
+
+def robust_z_within_length_bins(
+    frame: pd.DataFrame, value_column: str
+) -> pd.Series:
+    """Modified z-score within fixed bins; a finite zero-MAD group maps to zero."""
+
+    return _robust_z_details_within_length_bins(frame, value_column)["z"]
+
+
+def combine_strict_ood(
+    sequence_ood: pd.Series, evolutionary_signal_ood: pd.Series
+) -> pd.Series:
+    """Combine nullable OOD labels with pandas' Kleene boolean AND."""
+
+    return (
+        sequence_ood.astype("boolean")
+        & evolutionary_signal_ood.astype("boolean")
+    )
 
 
 def classify_evolutionary_signal_ood(
@@ -405,9 +440,7 @@ def classify_evolutionary_signal_ood(
             labeled.loc[
                 group.index, "evolutionary_signal_score"
             ] = score
-            cutoff_count = max(
-                1, int(math.ceil(count * bottom_fraction))
-            )
+            cutoff_count = int(math.floor(count * bottom_fraction))
             ordered_score = pd.DataFrame({
                 "score": score,
                 "protein_id": labeled.loc[group.index, "protein_id"],
@@ -420,8 +453,9 @@ def classify_evolutionary_signal_ood(
             ] = "classified"
             summary.update({
                 "status": "classified", "ood_count": cutoff_count,
-                "score_cutoff": float(
-                    ordered_score.iloc[cutoff_count - 1]["score"]
+                "score_cutoff": (
+                    float(ordered_score.iloc[cutoff_count - 1]["score"])
+                    if cutoff_count else None
                 ),
             })
         summaries.append(summary)
@@ -452,12 +486,11 @@ def rank_candidates(
     for _, model in model_pairs.groupby("model_name", sort=True):
         for candidate_type, x_name, y_name, x_sign, y_sign in specifications:
             ranked = model.copy()
-            ranked["component_x_z"] = robust_z_within_length_bins(
-                ranked, x_name
-            )
-            ranked["component_y_z"] = robust_z_within_length_bins(
-                ranked, y_name
-            )
+            x_details = _robust_z_details_within_length_bins(ranked, x_name)
+            y_details = _robust_z_details_within_length_bins(ranked, y_name)
+            for suffix in ("z", "median", "mad", "zero_mad"):
+                ranked[f"component_x_{suffix}"] = x_details[suffix]
+                ranked[f"component_y_{suffix}"] = y_details[suffix]
             ranked["candidate_score"] = (
                 x_sign * ranked["component_x_z"]
                 + y_sign * ranked["component_y_z"]
@@ -505,9 +538,12 @@ def rank_candidates(
             rows.append(ranked[[
                 "protein_id", "model_name", "candidate_type",
                 "sequence_length", "length_bin", "component_x_name",
-                "raw_component_x", "component_x_z", "component_y_name",
-                "raw_component_y", "component_y_z", "candidate_score",
-                "rank", "threshold", "memorization_candidate",
+                "raw_component_x", "component_x_z", "component_x_median",
+                "component_x_mad", "component_x_zero_mad",
+                "component_y_name", "raw_component_y", "component_y_z",
+                "component_y_median", "component_y_mad",
+                "component_y_zero_mad", "candidate_score", "rank",
+                "threshold", "memorization_candidate",
             ]])
     return pd.concat(rows, ignore_index=True) if rows else pd.DataFrame()
 
@@ -712,16 +748,8 @@ def run_analysis(
     pairs = pairs.drop(
         columns=["evolutionary_signal_ood"]
     ).merge(labels, on="protein_id", how="left", validate="many_to_one")
-    pairs["strict_ood"] = pd.Series(
-        pd.NA, index=pairs.index, dtype="boolean"
-    )
-    known = (
-        pairs["sequence_ood"].notna()
-        & pairs["evolutionary_signal_ood"].notna()
-    )
-    pairs.loc[known, "strict_ood"] = (
-        pairs.loc[known, "sequence_ood"]
-        & pairs.loc[known, "evolutionary_signal_ood"]
+    pairs["strict_ood"] = combine_strict_ood(
+        pairs["sequence_ood"], pairs["evolutionary_signal_ood"]
     )
     candidates = rank_candidates(pairs)
     plot_source = prepare_plot_source(pairs, candidates)
