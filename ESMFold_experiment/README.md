@@ -34,22 +34,25 @@ and atomic final renames:
 python scripts/download_data.py --config configs/experiment1.yaml --dataset trrosetta
 ```
 
-UniRef 2021_04 is never materialized as a 169 GB archive. The command streams
-the complete source once, validates its official byte count and MD5, and writes
-only the selected UniRef50 and UniRef90 member payloads atomically. Supply exact
-member basenames discovered from authoritative archive metadata; broad patterns
-and guessed permanent names are deliberately rejected:
+UniRef 2021_04 is streamed once and validated against its official byte count
+and MD5. The outer archive contains `uniref50.tar`, `uniref90.tar`, and
+`uniref100.tar`; the command streams the selected inner tar files without
+materializing them and retains only `uniref50.fasta.gz` and
+`uniref90.fasta.gz`. The 169 GB outer archive, both inner tar files, UniRef100,
+and XML payloads are never stored permanently. Both FASTA outputs remain
+`.partial` files until the complete outer archive passes validation, then commit
+together or roll back together:
 
 ```bash
 python scripts/download_data.py \
   --config configs/experiment1.yaml \
-  --dataset uniref \
-  --uniref50-member-basename <exact-UniRef50-FASTA-basename> \
-  --uniref90-member-basename <exact-UniRef90-FASTA-basename>
+  --dataset uniref
 ```
 
 Both modes append URL, expected and observed bytes, timestamp, checksum, final
-path, and resolved archive member names to `manifests/downloads.jsonl`.
+path, and the resolved outer-to-inner archive member chain to
+`manifests/downloads.jsonl`. Exact outer and inner basename flags remain
+available for controlled fixture archives.
 
 ## ESM-2 GPU runtime and resumable inference
 

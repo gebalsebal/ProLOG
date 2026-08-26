@@ -11,7 +11,7 @@ from esmfold_experiment.config import load_config
 from esmfold_experiment.download import (
     append_jsonl_atomic,
     download_atomic,
-    stream_extract_members_atomic,
+    stream_extract_nested_members_atomic,
 )
 from esmfold_experiment.sources import (
     TRROSETTA_SOURCES,
@@ -51,6 +51,16 @@ def _validate_uniref_member(basename: str, label: str) -> None:
         raise ValueError(f"{label} selector must be label-specific")
 
 
+def _validate_uniref_outer_member(basename: str, label: str) -> None:
+    if PurePosixPath(basename).name != basename:
+        raise ValueError(f"{label} outer selector must be an exact archive basename")
+    pattern = rf"^{label.casefold()}(?:[._-][a-z0-9]+)*\.tar$"
+    if re.fullmatch(pattern, basename.casefold()) is None:
+        raise ValueError(
+            f"{label} outer selector must name a label-specific tar member"
+        )
+
+
 def _uniref_output_name(label: str, member_basename: str) -> str:
     suffix = ".fasta.gz" if member_basename.endswith(".gz") else ".fasta"
     return f"{label}{suffix}"
@@ -64,8 +74,18 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--expected-bytes", type=int)
     parser.add_argument("--checksum-algorithm")
     parser.add_argument("--checksum")
-    parser.add_argument("--uniref50-member-basename")
-    parser.add_argument("--uniref90-member-basename")
+    parser.add_argument(
+        "--uniref50-outer-member-basename", default="uniref50.tar"
+    )
+    parser.add_argument(
+        "--uniref90-outer-member-basename", default="uniref90.tar"
+    )
+    parser.add_argument(
+        "--uniref50-member-basename", default="uniref50.fasta.gz"
+    )
+    parser.add_argument(
+        "--uniref90-member-basename", default="uniref90.fasta.gz"
+    )
     return parser
 
 
@@ -90,15 +110,16 @@ def main() -> None:
 
     member50 = args.uniref50_member_basename
     member90 = args.uniref90_member_basename
-    if not member50 or not member90:
-        raise ValueError(
-            "UniRef extraction requires exact --uniref50-member-basename and "
-            "--uniref90-member-basename values discovered from authoritative metadata"
-        )
+    outer50 = args.uniref50_outer_member_basename
+    outer90 = args.uniref90_outer_member_basename
     if member50 == member90:
         raise ValueError("UniRef50 and UniRef90 member selectors must be distinct")
+    if outer50 == outer90:
+        raise ValueError("UniRef50 and UniRef90 outer selectors must be distinct")
     _validate_uniref_member(member50, "UniRef50")
     _validate_uniref_member(member90, "UniRef90")
+    _validate_uniref_outer_member(outer50, "UniRef50")
+    _validate_uniref_outer_member(outer90, "UniRef90")
     if args.source_url:
         source = Source(
             name="uniref",
@@ -121,11 +142,17 @@ def main() -> None:
             checksum=args.checksum or UNIREF_2021_04_SOURCE.checksum,
         )
     root = config.paths.data_root / "raw" / "uniref"
-    download_record, extraction_records = stream_extract_members_atomic(
+    download_record, extraction_records = stream_extract_nested_members_atomic(
         source,
         {
-            member50: root / _uniref_output_name("uniref50", member50),
-            member90: root / _uniref_output_name("uniref90", member90),
+            outer50: (
+                member50,
+                root / _uniref_output_name("uniref50", member50),
+            ),
+            outer90: (
+                member90,
+                root / _uniref_output_name("uniref90", member90),
+            ),
         },
         config.runtime.minimum_free_gib,
     )

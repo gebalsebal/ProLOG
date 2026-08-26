@@ -39,6 +39,7 @@ class ExtractionRecord:
     checksum_algorithm: str
     checksum: str
     final_path: Path
+    outer_member_name: Optional[str] = None
 
 
 def _timestamp() -> str:
@@ -224,6 +225,7 @@ def _scan_members(
     archive: tarfile.TarFile,
     members: Mapping[str, Path],
     minimum_free_gib: Optional[float] = None,
+    outer_member_name: Optional[str] = None,
 ) -> Tuple[List[ExtractionRecord], List[Tuple[Path, Path]]]:
     selected = _validate_member_mapping(members)
     found = set()
@@ -272,6 +274,7 @@ def _scan_members(
                     "sha256",
                     digest.hexdigest(),
                     destination.resolve(),
+                    outer_member_name,
                 )
             )
         missing = set(selected) - found
@@ -452,6 +455,127 @@ def stream_extract_members_atomic(
         except BaseException:
             for partial, _ in pending:
                 partial.unlink(missing_ok=True)
+            raise
+    _commit_extractions(pending)
+    return (
+        DownloadRecord(
+            source.url,
+            source.expected_bytes,
+            reader.observed_bytes,
+            _timestamp(),
+            algorithm,
+            checksum,
+            None,
+        ),
+        records,
+    )
+
+
+def stream_extract_nested_members_atomic(
+    source: Source,
+    members: Mapping[str, Tuple[str, Path]],
+    minimum_free_gib: float,
+) -> Tuple[DownloadRecord, List[ExtractionRecord]]:
+    """Stream selected inner tar members and commit only after outer validation."""
+
+    selected: Dict[str, Tuple[str, Path]] = {}
+    destinations = set()
+    for outer_basename, (inner_basename, destination) in members.items():
+        if not outer_basename or PurePosixPath(outer_basename).name != outer_basename:
+            raise ValueError(
+                f"Allowed outer member {outer_basename!r} must be an exact basename"
+            )
+        if not inner_basename or PurePosixPath(inner_basename).name != inner_basename:
+            raise ValueError(
+                f"Allowed inner member {inner_basename!r} must be an exact basename"
+            )
+        resolved_destination = Path(destination)
+        destination_key = resolved_destination.resolve()
+        if destination_key in destinations:
+            raise ValueError("Each selected member must have a distinct destination")
+        destinations.add(destination_key)
+        selected[outer_basename] = (inner_basename, resolved_destination)
+    if not selected:
+        raise ValueError("At least one nested archive member must be selected")
+
+    _require_space_for(next(iter(selected.values()))[1], 0, minimum_free_gib)
+    algorithm = source.checksum_algorithm or "sha256"
+    found = set()
+    records: List[ExtractionRecord] = []
+    pending: List[Tuple[Path, Path]] = []
+    with _open_source(source.url) as (response, _):
+        reader = _HashingReader(response, algorithm)
+        try:
+            with tarfile.open(fileobj=reader, mode="r|*") as outer_archive:
+                for outer_member in outer_archive:
+                    if not _safe_member_name(outer_member.name):
+                        raise ValueError(
+                            f"Unsafe outer archive member: {outer_member.name}"
+                        )
+                    outer_basename = PurePosixPath(outer_member.name).name
+                    if outer_basename not in selected:
+                        continue
+                    if outer_basename in found:
+                        raise ValueError(
+                            f"Duplicate outer archive member basename: {outer_basename}"
+                        )
+                    if not outer_member.isfile():
+                        raise ValueError(
+                            "Selected outer archive member is not a regular file: "
+                            f"{outer_member.name}"
+                        )
+                    extracted = outer_archive.extractfile(outer_member)
+                    if extracted is None:
+                        raise ValueError(
+                            "Could not read selected outer archive member: "
+                            f"{outer_member.name}"
+                        )
+                    inner_basename, destination = selected[outer_basename]
+                    with extracted, tarfile.open(
+                        fileobj=extracted,
+                        mode="r|*",
+                    ) as inner_archive:
+                        inner_records, inner_pending = _scan_members(
+                            inner_archive,
+                            {inner_basename: destination},
+                            minimum_free_gib=minimum_free_gib,
+                            outer_member_name=outer_member.name,
+                        )
+                    found.add(outer_basename)
+                    records.extend(inner_records)
+                    pending.extend(inner_pending)
+            missing = set(selected) - found
+            if missing:
+                raise ValueError(
+                    "Missing outer archive member basename(s): "
+                    + ", ".join(sorted(missing))
+                )
+            for _ in iter(lambda: reader.read(1024 * 1024), b""):
+                pass
+            checksum = reader.digest.hexdigest()
+            if (
+                source.expected_bytes is not None
+                and reader.observed_bytes != source.expected_bytes
+            ):
+                raise ValueError(
+                    f"Expected {source.expected_bytes} bytes from {source.url}, "
+                    f"observed {reader.observed_bytes}"
+                )
+            if (
+                source.checksum is not None
+                and checksum.lower() != source.checksum.lower()
+            ):
+                raise ValueError(
+                    f"Expected {algorithm} checksum {source.checksum}, "
+                    f"observed {checksum}"
+                )
+        except BaseException:
+            for partial, _ in pending:
+                partial.unlink(missing_ok=True)
+            for _, destination in selected.values():
+                destination.with_name(f"{destination.name}.partial").unlink(
+                    missing_ok=True
+                )
             raise
     _commit_extractions(pending)
     return (

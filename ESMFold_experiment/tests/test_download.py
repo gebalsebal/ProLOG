@@ -19,6 +19,7 @@ from esmfold_experiment.download import (
     download_atomic,
     extract_members_atomic,
     stream_extract_members_atomic,
+    stream_extract_nested_members_atomic,
 )
 from esmfold_experiment.sources import Source
 
@@ -38,6 +39,16 @@ def _tar_gz(path: Path, members: list[tuple[str, bytes]]) -> bytes:
             info.size = len(payload)
             archive.addfile(info, io.BytesIO(payload))
     return path.read_bytes()
+
+
+def _tar_bytes(members: list[tuple[str, bytes]]) -> bytes:
+    payload = io.BytesIO()
+    with tarfile.open(fileobj=payload, mode="w") as archive:
+        for name, content in members:
+            info = tarfile.TarInfo(name)
+            info.size = len(content)
+            archive.addfile(info, io.BytesIO(content))
+    return payload.getvalue()
 
 
 @contextmanager
@@ -436,15 +447,137 @@ def test_stream_extract_hashes_complete_archive_without_materializing_it(
     ]
 
 
-def test_download_cli_uses_local_sources_and_writes_jsonl_provenance(
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ("unsafe_outer", "Unsafe outer"),
+        ("duplicate_outer", "Duplicate outer"),
+        ("missing_outer", "Missing outer"),
+        ("unsafe_inner", "Unsafe archive member"),
+        ("duplicate_inner", "Duplicate archive member"),
+        ("missing_inner", "Missing archive member"),
+    ],
+)
+def test_stream_nested_rejects_invalid_member_chains_and_preserves_outputs(
+    tmp_path: Path, case: str, message: str
+) -> None:
+    valid50 = _tar_bytes([("uniref50.fasta.gz", b"new 50")])
+    valid90 = _tar_bytes([("uniref90.fasta.gz", b"new 90")])
+    outer_members = [("uniref50.tar", valid50), ("uniref90.tar", valid90)]
+    if case == "unsafe_outer":
+        outer_members[0] = ("../uniref50.tar", valid50)
+    elif case == "duplicate_outer":
+        outer_members.insert(1, ("release/uniref50.tar", valid50))
+    elif case == "missing_outer":
+        outer_members.pop()
+    elif case == "unsafe_inner":
+        outer_members[0] = (
+            "uniref50.tar",
+            _tar_bytes([("../uniref50.fasta.gz", b"new 50")]),
+        )
+    elif case == "duplicate_inner":
+        outer_members[0] = (
+            "uniref50.tar",
+            _tar_bytes(
+                [
+                    ("one/uniref50.fasta.gz", b"first"),
+                    ("two/uniref50.fasta.gz", b"second"),
+                ]
+            ),
+        )
+    elif case == "missing_inner":
+        outer_members[0] = (
+            "uniref50.tar",
+            _tar_bytes([("not-uniref50.fasta.gz", b"new 50")]),
+        )
+
+    archive = tmp_path / "fixture.tar.gz"
+    compressed = _tar_gz(archive, outer_members)
+    output50 = tmp_path / "outputs" / "uniref50.fasta.gz"
+    output90 = tmp_path / "outputs" / "uniref90.fasta.gz"
+    output50.parent.mkdir()
+    output50.write_bytes(b"old 50")
+    output90.write_bytes(b"old 90")
+
+    with pytest.raises(ValueError, match=message):
+        stream_extract_nested_members_atomic(
+            _source(archive, expected_bytes=len(compressed)),
+            {
+                "uniref50.tar": ("uniref50.fasta.gz", output50),
+                "uniref90.tar": ("uniref90.fasta.gz", output90),
+            },
+            8.0,
+        )
+
+    assert output50.read_bytes() == b"old 50"
+    assert output90.read_bytes() == b"old 90"
+    assert list(output50.parent.glob("*.partial")) == []
+
+
+def test_stream_nested_validates_complete_outer_before_committing_outputs(
     tmp_path: Path,
 ) -> None:
     archive = tmp_path / "fixture.tar.gz"
     compressed = _tar_gz(
         archive,
         [
-            ("release/uniref50.fasta", b">50\nAAAA\n"),
-            ("release/uniref90.fasta", b">90\nCCCC\n"),
+            (
+                "uniref50.tar",
+                _tar_bytes([("uniref50.fasta.gz", b"new 50")]),
+            ),
+            (
+                "uniref90.tar",
+                _tar_bytes([("uniref90.fasta.gz", b"new 90")]),
+            ),
+        ],
+    )
+    source = Source(
+        name="nested-fixture",
+        url=archive.resolve().as_uri(),
+        expected_bytes=len(compressed),
+        checksum_algorithm="md5",
+        checksum="0" * 32,
+    )
+    output50 = tmp_path / "outputs" / "uniref50.fasta.gz"
+    output90 = tmp_path / "outputs" / "uniref90.fasta.gz"
+    output50.parent.mkdir()
+    output50.write_bytes(b"old 50")
+    output90.write_bytes(b"old 90")
+
+    with pytest.raises(ValueError, match="Expected md5 checksum"):
+        stream_extract_nested_members_atomic(
+            source,
+            {
+                "uniref50.tar": ("uniref50.fasta.gz", output50),
+                "uniref90.tar": ("uniref90.fasta.gz", output90),
+            },
+            8.0,
+        )
+
+    assert output50.read_bytes() == b"old 50"
+    assert output90.read_bytes() == b"old 90"
+    assert list(output50.parent.glob("*.partial")) == []
+
+
+def test_download_cli_uses_local_sources_and_writes_jsonl_provenance(
+    tmp_path: Path,
+) -> None:
+    archive = tmp_path / "fixture.tar.gz"
+    inner50 = _tar_bytes(
+        [("release/uniref50/uniref50.fasta.gz", b">50\nAAAA\n")]
+    )
+    inner90 = _tar_bytes(
+        [("release/uniref90/uniref90.fasta.gz", b">90\nCCCC\n")]
+    )
+    compressed = _tar_gz(
+        archive,
+        [
+            (
+                "uniref100.tar",
+                _tar_bytes([("uniref100.xml.gz", b"not retained")]),
+            ),
+            ("uniref50.tar", inner50),
+            ("uniref90.tar", inner90),
         ],
     )
     config = tmp_path / "config.yaml"
@@ -488,10 +621,6 @@ dca:
             "md5",
             "--checksum",
             hashlib.md5(compressed).hexdigest(),
-            "--uniref50-member-basename",
-            "uniref50.fasta",
-            "--uniref90-member-basename",
-            "uniref90.fasta",
         ],
         check=False,
         capture_output=True,
@@ -500,20 +629,31 @@ dca:
     )
 
     assert result.returncode == 0, result.stderr
-    assert (tmp_path / "data" / "raw" / "uniref" / "uniref50.fasta").read_bytes() == b">50\nAAAA\n"
-    assert (tmp_path / "data" / "raw" / "uniref" / "uniref90.fasta").read_bytes() == b">90\nCCCC\n"
+    assert (
+        tmp_path / "data" / "raw" / "uniref" / "uniref50.fasta.gz"
+    ).read_bytes() == b">50\nAAAA\n"
+    assert (
+        tmp_path / "data" / "raw" / "uniref" / "uniref90.fasta.gz"
+    ).read_bytes() == b">90\nCCCC\n"
     records = [
         json.loads(line)
         for line in (tmp_path / "manifests" / "downloads.jsonl").read_text().splitlines()
     ]
     assert records[0]["url"] == archive.resolve().as_uri()
+    assert sorted(
+        path.name
+        for path in (tmp_path / "data" / "raw" / "uniref").iterdir()
+    ) == ["uniref50.fasta.gz", "uniref90.fasta.gz"]
     assert records[0]["expected_bytes"] == len(compressed)
     assert records[0]["observed_bytes"] == len(compressed)
     assert records[0]["checksum"] == hashlib.md5(compressed).hexdigest()
     assert records[0]["final_path"] is None
-    assert {record["member_name"] for record in records[1:]} == {
-        "release/uniref50.fasta",
-        "release/uniref90.fasta",
+    assert {
+        (record["outer_member_name"], record["member_name"])
+        for record in records[1:]
+    } == {
+        ("uniref50.tar", "release/uniref50/uniref50.fasta.gz"),
+        ("uniref90.tar", "release/uniref90/uniref90.fasta.gz"),
     }
 
 
