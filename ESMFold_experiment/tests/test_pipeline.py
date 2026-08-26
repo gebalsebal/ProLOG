@@ -1,22 +1,16 @@
 import hashlib
 import io
 import json
-import runpy
 import subprocess
 import sys
 import tarfile
 import textwrap
 from pathlib import Path
-from unittest import mock
 
 import numpy as np
 import pandas as pd
 import pytest
 
-import esmfold_experiment.dca as dca_module
-import esmfold_experiment.sources as source_definitions
-from esmfold_experiment.dca import _run_dca_record_for_test
-from esmfold_experiment.sources import Source
 
 from esmfold_experiment.pipeline import (
     STAGE_NAMES,
@@ -276,7 +270,7 @@ def test_preflight_allows_sources_that_selected_download_stages_will_create(
 ):
     config = _write_config(tmp_path)
     _install_fake_runtimes(tmp_path)
- 
+
     assert required_paths_for_range(
         config, project_root=tmp_path, from_stage="download-trrosetta"
     ) == ()
@@ -312,7 +306,7 @@ def test_preflight_requires_upstream_sources_when_starting_from_later_stage(
         check for check in payload["checks"]
         if check["name"] == "source-prerequisite" and not check["ok"]
     ]
-    assert len(failed_sources) == 5
+    assert len(failed_sources) == 3
     assert payload["status"] == "failed"
 
 
@@ -356,6 +350,17 @@ def _write_local_archives(root: Path) -> tuple[Path, Path]:
         _add_tar_member(archive, "uniref50.tar", inner50)
         _add_tar_member(archive, "uniref90.tar", inner90)
     return source_root, uniref
+
+
+def _enable_fixture_config(config: Path, trro_sources: Path, uniref: Path) -> None:
+    with config.open("a", encoding="utf-8") as handle:
+        handle.write(
+            "fixture:\n"
+            "  enabled: true\n"
+            f"  trrosetta_source_root: {trro_sources}\n"
+            f"  uniref_archive: {uniref}\n"
+            "  expected_count: 3\n"
+        )
 
 
 def _write_protocol_mmseqs(path: Path) -> None:
@@ -402,71 +407,17 @@ class _ProductionFixtureRunner:
         self.trro_sources = trro_sources
         self.uniref = uniref
         self.executed: list[str] = []
+        self.process_boundaries: list[str] = []
 
     def __call__(self, argv):
         arguments = [str(value) for value in argv]
-        if arguments[1:3] == ["-m", "esmfold_experiment.pipeline"]:
-            self.executed.append("preflight")
-            return subprocess.CompletedProcess(
-                arguments,
-                run_preflight(
-                    self.config,
-                    project_root=self.project_root,
-                    command_runner=_successful_probe,
-                ),
-            )
-        script = Path(arguments[1]).name
-        self.executed.append(script)
-        if script == "download_data.py" and arguments[-1] == "trrosetta":
-            local_sources = tuple(
-                Source(
-                    name=path.name,
-                    url=path.resolve().as_uri(),
-                    expected_bytes=path.stat().st_size,
-                )
-                for path in sorted(self.trro_sources.iterdir())
-            )
-            with mock.patch.object(source_definitions, "TRROSETTA_SOURCES", local_sources):
-                with mock.patch.object(sys, "argv", arguments[1:]):
-                    runpy.run_path(arguments[1], run_name="__main__")
-            return subprocess.CompletedProcess(arguments, 0)
-        if script == "download_data.py":
-            payload = self.uniref.read_bytes()
-            arguments.extend([
-                "--source-url", self.uniref.resolve().as_uri(),
-                "--expected-bytes", str(len(payload)),
-                "--checksum-algorithm", "sha256",
-                "--checksum", hashlib.sha256(payload).hexdigest(),
-            ])
-        elif script == "prepare_trrosetta.py":
-            arguments.extend(["--fixture-mode", "--expected-count", "3"])
-        elif script == "run_esm2.py":
-            arguments.extend([
-                "--device", "cpu", "--fixture-mode",
-                "--backend", "deterministic-fixture",
-            ])
-        elif script == "run_dca.py":
-            def fixture_record(**kwargs):
-                kwargs.pop("adapter")
-                return _run_dca_record_for_test(
-                    **kwargs,
-                    score_function=lambda msa, run_name: np.zeros(
-                        (msa.shape[1], msa.shape[1]), dtype=np.float64
-                    ),
-                    alignment_path_function=lambda protein_id: Path(
-                        arguments[arguments.index("--work-root") + 1]
-                    ) / f"{protein_id}.a3m",
-                )
-
-            class FixtureAdapter:
-                def __init__(self, **_kwargs):
-                    pass
-
-            with mock.patch.object(dca_module, "PydcaMfDcaAdapter", FixtureAdapter), mock.patch.object(
-                dca_module, "run_dca_record", fixture_record
-            ), mock.patch.object(sys, "argv", arguments[1:]):
-                runpy.run_path(arguments[1], run_name="__main__")
-            return subprocess.CompletedProcess(arguments, 0)
+        stage = (
+            "preflight"
+            if arguments[1:3] == ["-m", "esmfold_experiment.pipeline"]
+            else Path(arguments[1]).name
+        )
+        self.executed.append(stage)
+        self.process_boundaries.append(stage)
         return subprocess.run(
             arguments,
             check=False,
@@ -480,6 +431,7 @@ def test_three_protein_fixture_executes_all_ten_production_stages(tmp_path: Path
     config = _write_config(tmp_path)
     project_root = Path(__file__).parents[1].resolve()
     trro_sources, uniref = _write_local_archives(tmp_path)
+    _enable_fixture_config(config, trro_sources, uniref)
     _write_protocol_mmseqs(tmp_path / "tools/mmseqs")
     runner = _ProductionFixtureRunner(config, project_root, trro_sources, uniref)
 
@@ -494,6 +446,7 @@ def test_three_protein_fixture_executes_all_ten_production_stages(tmp_path: Path
         "run_mmseqs.py", "run_mmseqs.py", "run_esm2.py", "run_esm2.py",
         "run_dca.py", "analyze_results.py",
     ]
+    assert len(runner.process_boundaries) == 10
 
     for stage in EXPECTED_STAGES:
         manifest = json.loads(
@@ -677,6 +630,7 @@ def test_downstream_and_resume_reject_tampered_or_incomplete_producer_manifests(
     config = _write_config(tmp_path)
     project_root = Path(__file__).parents[1].resolve()
     trro_sources, uniref = _write_local_archives(tmp_path)
+    _enable_fixture_config(config, trro_sources, uniref)
     _write_protocol_mmseqs(tmp_path / "tools/mmseqs")
     runner = _ProductionFixtureRunner(config, project_root, trro_sources, uniref)
     assert run_pipeline(
@@ -687,7 +641,7 @@ def test_downstream_and_resume_reject_tampered_or_incomplete_producer_manifests(
     def forbidden(_argv):
         raise AssertionError("invalid producer state executed a downstream stage")
 
-    summary = tmp_path / "data/work/mmseqs/uniref50/summary.tsv"
+    summary = tmp_path / "data/work/mmseqs/uniref90/summary.tsv"
     original = summary.read_bytes()
     summary.write_bytes(original + b"tampered\n")
     assert run_pipeline(
@@ -696,9 +650,162 @@ def test_downstream_and_resume_reject_tampered_or_incomplete_producer_manifests(
     ) == 2
     summary.write_bytes(original)
 
-    record = next((tmp_path / "results/generated/esm2_metrics.jsonl.records").glob("*.json"))
+    store = tmp_path / "results/generated/esm2_metrics.jsonl.records"
+    record = next(
+        path for path in store.glob("*.json")
+        if json.loads(path.read_text()).get("model_name") == "esm2_t33_650M_UR50D"
+    )
     record.write_text("{}\n", encoding="utf-8")
     assert run_pipeline(
-        config, project_root=project_root, resume=True,
+        config, project_root=project_root, from_stage="analyze", to_stage="analyze",
         command_runner=forbidden, run_preflight_checks=True,
     ) == 2
+
+
+def test_resume_reexecutes_failed_stage_and_downstream(tmp_path: Path):
+    config = _write_config(tmp_path)
+    calls = []
+
+    def runner(argv):
+        stage = Path(argv[1]).name
+        calls.append(stage)
+        if stage == "prepare_trrosetta.py":
+            tables = tmp_path / "data/work/trrosetta/tables"
+            tables.mkdir(parents=True, exist_ok=True)
+            for name in ("proteins.tsv", "structures.tsv", "msa_depth.tsv"):
+                (tables / name).write_text(
+                    "protein_id\tstatus\tfailure_reason\np1\tok\t\n", encoding="utf-8"
+                )
+            return subprocess.CompletedProcess(argv, 7 if calls.count(stage) == 1 else 0)
+        if stage == "run_mmseqs.py":
+            summary = tmp_path / "data/work/mmseqs/uniref50/summary.tsv"
+            summary.parent.mkdir(parents=True, exist_ok=True)
+            summary.write_text(
+                "query\tstatus\thit_count\tmax_identity_primary\tmax_identity_all\tselected_target\tselected_identity\tselected_qcov\tselected_tcov\tselected_alnlen\tselected_evalue\tselected_bits\n"
+                "p1\thit\t1\t0.4\t0.4\tt1\t0.4\t1.0\t1.0\t4\t1e-10\t20\n",
+                encoding="utf-8",
+            )
+        return subprocess.CompletedProcess(argv, 0)
+
+    assert run_pipeline(
+        config, project_root=tmp_path, from_stage="prepare", to_stage="mmseqs-uniref50",
+        command_runner=runner, run_preflight_checks=False,
+    ) == 7
+    assert run_pipeline(
+        config, project_root=tmp_path, from_stage="prepare", to_stage="mmseqs-uniref50",
+        resume=True, command_runner=runner, run_preflight_checks=False,
+    ) == 0
+    assert calls.count("prepare_trrosetta.py") == 2
+    assert calls.count("run_mmseqs.py") == 1
+
+
+def test_successful_process_with_invalid_outputs_is_failed_not_complete(tmp_path: Path):
+    config = _write_config(tmp_path)
+
+    def invalid_prepare(argv):
+        tables = tmp_path / "data/work/trrosetta/tables"
+        tables.mkdir(parents=True)
+        (tables / "proteins.tsv").write_text(
+            "protein_id\tstatus\tfailure_reason\np1\tok\t\n", encoding="utf-8"
+        )
+        (tables / "structures.tsv").write_text(
+            "protein_id\tstatus\tfailure_reason\np2\tok\t\n", encoding="utf-8"
+        )
+        (tables / "msa_depth.tsv").write_text(
+            "protein_id\tstatus\tfailure_reason\np1\tok\t\n", encoding="utf-8"
+        )
+        return subprocess.CompletedProcess(argv, 0)
+
+    assert run_pipeline(
+        config, project_root=tmp_path, from_stage="prepare", to_stage="prepare",
+        command_runner=invalid_prepare, run_preflight_checks=False,
+    ) != 0
+    manifest = json.loads((tmp_path / "manifests/stages/prepare.json").read_text())
+    assert manifest["status"] == "failed"
+    assert manifest["exit_code"] != 0
+    assert "cohort" in manifest["error"]
+
+
+def test_esm_manifest_rejects_extra_protein_and_650_combined_mismatch(tmp_path: Path):
+    config = _write_config(tmp_path)
+    project_root = Path(__file__).parents[1].resolve()
+    trro_sources, uniref = _write_local_archives(tmp_path)
+    _enable_fixture_config(config, trro_sources, uniref)
+    _write_protocol_mmseqs(tmp_path / "tools/mmseqs")
+    runner = _ProductionFixtureRunner(config, project_root, trro_sources, uniref)
+    assert run_pipeline(
+        config, project_root=project_root, run_preflight_checks=False,
+        command_runner=runner,
+    ) == 0
+    stages = build_stages(config, project_root=project_root)
+    stage150, stage650 = stages[6], stages[7]
+    store = tmp_path / "results/generated/esm2_metrics.jsonl.records"
+    sample = next(
+        json.loads(path.read_text()) for path in store.glob("*.json")
+        if json.loads(path.read_text()).get("model_name") == "esm2_t30_150M_UR50D"
+    )
+    sample["protein_id"] = "extra"
+    (store / "extra-150.json").write_text(json.dumps(sample), encoding="utf-8")
+    with pytest.raises(ValueError, match="record digest|protein set"):
+        validate_stage_manifest(
+            stage150, tmp_path / "manifests/stages/esm2-150m.json", config, stages
+        )
+    (store / "extra-150.json").unlink()
+    combined = tmp_path / "results/generated/esm2_metrics.jsonl"
+    combined.write_text("{}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="combined ESM"):
+        validate_stage_manifest(
+            stage650, tmp_path / "manifests/stages/esm2-650m.json", config, stages
+        )
+
+
+def test_analysis_only_validates_dag_without_deleted_raw_inputs(tmp_path: Path):
+    config = _write_config(tmp_path)
+    project_root = Path(__file__).parents[1].resolve()
+    trro_sources, uniref = _write_local_archives(tmp_path)
+    _enable_fixture_config(config, trro_sources, uniref)
+    _write_protocol_mmseqs(tmp_path / "tools/mmseqs")
+    runner = _ProductionFixtureRunner(config, project_root, trro_sources, uniref)
+    assert run_pipeline(
+        config, project_root=project_root, run_preflight_checks=False,
+        command_runner=runner,
+    ) == 0
+    for raw in (tmp_path / "data/raw").rglob("*"):
+        if raw.is_file():
+            raw.unlink()
+    assert run_pipeline(
+        config, project_root=project_root, from_stage="analyze", to_stage="analyze",
+        command_runner=runner, run_preflight_checks=True,
+    ) == 0
+
+
+def test_preflight_stage_argv_includes_runtime_range_in_dry_run(tmp_path: Path, capsys):
+    config = _write_config(tmp_path)
+    assert run_pipeline(
+        config, project_root=tmp_path, from_stage="preflight", to_stage="prepare",
+        dry_run=True,
+    ) == 0
+    first = capsys.readouterr().out.splitlines()[0]
+    assert "--from-stage preflight --to-stage prepare" in first
+
+
+
+@pytest.mark.parametrize(
+    ("script_name", "arguments"),
+    [
+        ("download_data.py", ["--config", "missing.yaml", "--dataset", "trrosetta",
+                              "--trrosetta-source-root", "/tmp/fixture"]),
+        ("run_dca.py", ["--msa-depth", "missing.tsv", "--work-root", "/tmp/work",
+                        "--output", "/tmp/out.jsonl", "--backend", "deterministic-fixture"]),
+    ],
+)
+def test_fixture_only_cli_options_require_explicit_fixture_mode(
+    script_name: str, arguments: list[str],
+):
+    script = Path(__file__).parents[1] / "scripts" / script_name
+    result = subprocess.run(
+        [sys.executable, str(script), *arguments],
+        check=False, capture_output=True, text=True,
+    )
+    assert result.returncode != 0
+    assert "requires --fixture-mode" in result.stderr

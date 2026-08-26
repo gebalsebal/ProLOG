@@ -394,6 +394,9 @@ def test_proxy_summary_is_published_only_when_both_database_summaries_exist(
     pd.DataFrame([{
         "query": "q1", "status": "hit", "max_identity_primary": 0.4,
         "max_identity_all": 0.4, "hit_count": 1,
+        "selected_target": "t1", "selected_identity": 0.4,
+        "selected_qcov": 0.9, "selected_tcov": 0.9,
+        "selected_alnlen": 4, "selected_evalue": 1e-10, "selected_bits": 20.0,
     }]).to_csv(summary50, sep="\t", index=False)
     with pytest.raises(FileNotFoundError):
         publish_proxy_ood_summary(summary50, summary90, 0.3, output)
@@ -402,6 +405,9 @@ def test_proxy_summary_is_published_only_when_both_database_summaries_exist(
     pd.DataFrame([{
         "query": "q1", "status": "no_valid_hit", "max_identity_primary": None,
         "max_identity_all": None, "hit_count": 0,
+        "selected_target": None, "selected_identity": None,
+        "selected_qcov": None, "selected_tcov": None,
+        "selected_alnlen": None, "selected_evalue": None, "selected_bits": None,
     }]).to_csv(summary90, sep="\t", index=False)
     publish_proxy_ood_summary(summary50, summary90, 0.3, output)
     assert output.is_file()
@@ -770,3 +776,32 @@ def test_proxy_publication_rejects_incomplete_database_summaries(
     with pytest.raises(ValueError, match=message):
         publish_proxy_ood_summary(paths[0], paths[1], .3, output)
     assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"query": "q1", "status": "hit", "hit_count": 1,
+         "max_identity_primary": float("nan"), "max_identity_all": .4,
+         "selected_target": "t1", "selected_identity": .4,
+         "selected_qcov": .9, "selected_tcov": .9, "selected_alnlen": 4,
+         "selected_evalue": 1e-10, "selected_bits": 20},
+        {"query": "q1", "status": "no_valid_hit", "hit_count": 0,
+         "max_identity_primary": .2, "max_identity_all": None,
+         "selected_target": None, "selected_identity": None,
+         "selected_qcov": None, "selected_tcov": None, "selected_alnlen": None,
+         "selected_evalue": None, "selected_bits": None},
+    ],
+)
+def test_proxy_publication_rejects_status_metric_contract_violations(
+    tmp_path: Path, row,
+):
+    from esmfold_experiment.mmseqs import publish_proxy_ood_summary
+
+    paths = []
+    for database in ("50", "90"):
+        path = tmp_path / f"uniref{database}.tsv"
+        pd.DataFrame([row]).to_csv(path, sep="\t", index=False)
+        paths.append(path)
+    with pytest.raises(ValueError, match="metric contract"):
+        publish_proxy_ood_summary(paths[0], paths[1], .3, tmp_path / "out.tsv")

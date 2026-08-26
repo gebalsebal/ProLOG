@@ -823,6 +823,56 @@ def run_uniref_database(
     return results
 
 
+def validate_summary_metric_contract(summary: pd.DataFrame, name: str) -> None:
+    selected = (
+        "max_identity_primary", "selected_target", "selected_identity",
+        "selected_qcov", "selected_tcov", "selected_alnlen",
+        "selected_evalue", "selected_bits",
+    )
+    required = {"query", "status", "hit_count", "max_identity_all", *selected}
+    if not required.issubset(summary.columns):
+        raise ValueError(f"{name} summary metric contract is missing columns")
+
+    def finite(value: Any) -> bool:
+        try:
+            return math.isfinite(float(value))
+        except (TypeError, ValueError):
+            return False
+
+    for row in summary.to_dict("records"):
+        status = str(row["status"])
+        count = row["hit_count"]
+        if not finite(count) or int(count) != float(count) or int(count) < 0:
+            raise ValueError(f"{name} summary metric contract has invalid hit_count")
+        if status == "hit":
+            fractions = (
+                row["max_identity_primary"], row["max_identity_all"],
+                row["selected_identity"], row["selected_qcov"], row["selected_tcov"],
+            )
+            if (
+                int(count) <= 0
+                or any(not finite(value) or not 0.0 <= float(value) <= 1.0 for value in fractions)
+                or not str(row["selected_target"])
+                or not finite(row["selected_alnlen"]) or float(row["selected_alnlen"]) <= 0
+                or not finite(row["selected_evalue"]) or float(row["selected_evalue"]) < 0
+                or not finite(row["selected_bits"])
+            ):
+                raise ValueError(f"{name} hit row violates metric contract")
+        elif status == "no_valid_hit":
+            if int(count) != 0 or pd.notna(row["max_identity_all"]) or any(
+                pd.notna(row[column]) for column in selected
+            ):
+                raise ValueError(f"{name} no-hit row violates metric contract")
+        elif status == "no_primary_hit":
+            if (
+                int(count) <= 0
+                or not finite(row["max_identity_all"])
+                or not 0.0 <= float(row["max_identity_all"]) <= 1.0
+                or any(pd.notna(row[column]) for column in selected)
+            ):
+                raise ValueError(f"{name} no-primary-hit row violates metric contract")
+
+
 def publish_proxy_ood_summary(
     uniref50_summary: Path,
     uniref90_summary: Path,
@@ -843,6 +893,8 @@ def publish_proxy_ood_summary(
             raise ValueError(f"{name} summary must contain terminal valid statuses")
     if set(summary50["query"].astype(str)) != set(summary90["query"].astype(str)):
         raise ValueError("UniRef50 and UniRef90 query sets must be identical")
+    validate_summary_metric_contract(summary50, "UniRef50")
+    validate_summary_metric_contract(summary90, "UniRef90")
     _write_ood_summary(summary50, summary90, identity_threshold, destination)
 
 

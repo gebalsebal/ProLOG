@@ -7,10 +7,12 @@ import sys
 from pathlib import Path
 from typing import Optional
 
+import numpy as np
 import pandas as pd
 
 from esmfold_experiment.dca import (
     DcaRunSettings,
+    _run_dca_record_for_test,
     PydcaMfDcaAdapter,
     compact_dca_records,
     run_dca_record,
@@ -31,6 +33,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--bootstrap-replicates", type=int, default=20)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--fixture-mode", action="store_true")
+    parser.add_argument(
+        "--backend", choices=("pydca", "deterministic-fixture"), default="pydca"
+    )
     return parser
 
 
@@ -46,6 +52,10 @@ def _code_version() -> str:
 
 def main(argv: Optional[list[str]] = None) -> None:
     args = _parser().parse_args(argv)
+    if args.backend == "deterministic-fixture" and not args.fixture_mode:
+        _parser().error("--backend deterministic-fixture requires --fixture-mode")
+    if args.fixture_mode and args.backend != "deterministic-fixture":
+        _parser().error("--fixture-mode requires --backend deterministic-fixture")
     msa_depth = pd.read_csv(
         args.msa_depth,
         sep="\t",
@@ -76,28 +86,39 @@ def main(argv: Optional[list[str]] = None) -> None:
         bootstrap_replicates=args.bootstrap_replicates,
         seed=args.seed,
     )
-    adapter = PydcaMfDcaAdapter(
-        work_root=args.work_root,
-        attestation_path=args.attestation,
-        pseudocount=settings.pseudocount,
-        sequence_identity=settings.sequence_identity,
-    )
+    adapter = None
+    if args.backend == "pydca":
+        adapter = PydcaMfDcaAdapter(
+            work_root=args.work_root,
+            attestation_path=args.attestation,
+            pseudocount=settings.pseudocount,
+            sequence_identity=settings.sequence_identity,
+        )
     code_version = _code_version()
     ordered = msa_depth.sort_values("protein_id")
     ordered_ids = ordered["protein_id"].astype(str).tolist()
     for row in ordered.itertuples(index=False):
-        result = run_dca_record(
+        common = dict(
             protein_id=str(row.protein_id),
             normalized_msa_path=Path(row.normalized_a3m_path),
             neff=float(row.neff),
             structure_truth_path=truth_paths.get(str(row.protein_id)),
             output_path=args.output,
-            adapter=adapter,
             settings=settings,
             code_version=code_version,
             resume=args.resume,
             compact=False,
         )
+        if args.backend == "deterministic-fixture":
+            result = _run_dca_record_for_test(
+                **common,
+                score_function=lambda msa, run_name: np.zeros(
+                    (msa.shape[1], msa.shape[1]), dtype=np.float64
+                ),
+                alignment_path_function=lambda protein_id: args.work_root / f"{protein_id}.a3m",
+            )
+        else:
+            result = run_dca_record(**common, adapter=adapter)
         print(f"{row.protein_id}: {result['evolutionary_signal']['status']}")
     compact_dca_records(args.output, ordered_ids)
 
