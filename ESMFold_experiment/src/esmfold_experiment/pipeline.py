@@ -585,22 +585,36 @@ VALIDATOR_REGISTRY = {
 }
 
 
+def _external_dependency_names(
+    stages: Sequence[Stage],
+    from_stage: Optional[str],
+    to_stage: Optional[str],
+) -> tuple[str, ...]:
+    selected_names = select_stages(from_stage, to_stage)
+    selected = set(selected_names)
+    external: list[str] = []
+    for name in selected_names:
+        for dependency in _stage_by_name(stages, name).dependencies:
+            if dependency not in selected and dependency not in external:
+                external.append(dependency)
+    return tuple(external)
+
+
 def required_paths_for_range(
     config_path: Path,
     *,
     project_root: Optional[Path] = None,
     from_stage: Optional[str] = None,
+    to_stage: Optional[str] = None,
 ) -> tuple[Path, ...]:
     """Return outputs of the selected range's direct external producers."""
 
-    first = from_stage or STAGE_NAMES[0]
-    if first not in STAGE_NAMES:
-        raise ValueError(f"unknown from-stage: {first}")
-    stages = {stage.name: stage for stage in build_stages(config_path, project_root=project_root)}
+    stages = build_stages(config_path, project_root=project_root)
+    by_name = {stage.name: stage for stage in stages}
     return tuple(
         output
-        for dependency in stages[first].dependencies
-        for output in stages[dependency].outputs
+        for dependency in _external_dependency_names(stages, from_stage, to_stage)
+        for output in by_name[dependency].outputs
     )
 
 
@@ -653,7 +667,7 @@ def run_preflight(
     config_file = Path(config_path).expanduser().resolve()
     config = load_config(config_file)
     selected = select_stages(from_stage, to_stage)
-    runner = command_runner or (_fixture_probe_runner if fixture_mode else _probe_runner)
+    runner = _fixture_probe_runner if fixture_mode else (command_runner or _probe_runner)
     checks: list[dict[str, Any]] = []
     software: dict[str, Any] = {}
     hardware: dict[str, Any] = {"cuda": None}
@@ -691,7 +705,8 @@ def run_preflight(
     )
 
     for path in required_paths_for_range(
-        config_file, project_root=root, from_stage=from_stage
+        config_file, project_root=root, from_stage=from_stage,
+        to_stage=to_stage,
     ):
         record("source-prerequisite", path.is_file(), path=str(path))
 
@@ -815,12 +830,12 @@ def validate_manifests_for_run(
 ) -> bool:
     """Validate only external direct producers, plus transitive manifest provenance."""
 
-    selected = set(select_stages(from_stage, to_stage))
-    first = _stage_by_name(stages, from_stage or STAGE_NAMES[0])
-    visited: set[str] = set()
+    direct_dependencies = _external_dependency_names(stages, from_stage, to_stage)
+    validation_strength: dict[str, int] = {}
 
     def validate_dependency(name: str, *, direct: bool) -> None:
-        if name in visited:
+        strength = int(direct)
+        if validation_strength.get(name, -1) >= strength:
             return
         stage = _stage_by_name(stages, name)
         manifest = Path(manifests_root) / "stages" / f"{name}.json"
@@ -832,13 +847,12 @@ def validate_manifests_for_run(
             validate_outputs=direct,
             validate_semantics=direct,
         )
-        visited.add(name)
+        validation_strength[name] = strength
         for ancestor in stage.dependencies:
             validate_dependency(ancestor, direct=False)
 
-    for dependency in first.dependencies:
-        if dependency not in selected:
-            validate_dependency(dependency, direct=True)
+    for dependency in direct_dependencies:
+        validate_dependency(dependency, direct=True)
     return True
 
 
@@ -864,6 +878,7 @@ def run_pipeline(
         config_file, project_root=root, resume=resume,
         from_stage=from_stage, to_stage=to_stage,
     )
+    fixture_mode = "--fixture-mode" in _stage_by_name(all_stages, "preflight").argv
     if run_preflight_checks and not dry_run:
         try:
             validate_manifests_for_run(
@@ -877,6 +892,7 @@ def run_pipeline(
         preflight_exit = run_preflight(
             config_file, project_root=root, from_stage=from_stage,
             to_stage=to_stage, command_runner=command_runner,
+            fixture_mode=fixture_mode,
         )
         if preflight_exit != 0:
             return preflight_exit
@@ -896,14 +912,8 @@ def run_pipeline(
         )
         atomic_write_json(payload, manifest_path)
         try:
-            if stage.name == "preflight" and run_preflight_checks:
-                exit_code = run_preflight(
-                    config_file, project_root=root, from_stage=from_stage,
-                    to_stage=to_stage, command_runner=command_runner,
-                )
-            else:
-                completed = runner(stage.argv)
-                exit_code = int(completed.returncode)
+            completed = runner(stage.argv)
+            exit_code = int(completed.returncode)
         except OSError as error:
             exit_code = int(getattr(error, "errno", None) or 1)
             payload["error"] = str(error)

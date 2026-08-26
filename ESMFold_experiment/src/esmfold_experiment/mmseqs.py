@@ -852,7 +852,9 @@ def validate_summary_metric_contract(summary: pd.DataFrame, name: str) -> None:
             if (
                 int(count) <= 0
                 or any(not finite(value) or not 0.0 <= float(value) <= 1.0 for value in fractions)
-                or not str(row["selected_target"])
+                or not pd.notna(row["selected_target"])
+                or not isinstance(row["selected_target"], str)
+                or not row["selected_target"].strip()
                 or not finite(row["selected_alnlen"]) or float(row["selected_alnlen"]) <= 0
                 or not finite(row["selected_evalue"]) or float(row["selected_evalue"]) < 0
                 or not finite(row["selected_bits"])

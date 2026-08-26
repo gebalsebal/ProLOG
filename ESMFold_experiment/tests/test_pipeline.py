@@ -310,6 +310,36 @@ def test_preflight_requires_upstream_sources_when_starting_from_later_stage(
     assert payload["status"] == "failed"
 
 
+@pytest.mark.parametrize(
+    ("from_stage", "to_stage", "external_producers"),
+    [
+        ("prepare", "mmseqs-uniref50", {"download-trrosetta", "download-uniref"}),
+        ("dca", "analyze", {"prepare", "mmseqs-uniref90", "esm2-650m"}),
+    ],
+)
+def test_preflight_prerequisites_include_all_external_direct_producers(
+    tmp_path: Path,
+    from_stage: str,
+    to_stage: str,
+    external_producers: set[str],
+):
+    config = _write_config(tmp_path)
+    stages = {
+        stage.name: stage for stage in build_stages(config, project_root=tmp_path)
+    }
+
+    assert set(required_paths_for_range(
+        config,
+        project_root=tmp_path,
+        from_stage=from_stage,
+        to_stage=to_stage,
+    )) == {
+        output
+        for name in external_producers
+        for output in stages[name].outputs
+    }
+
+
 def _add_tar_member(archive: tarfile.TarFile, name: str, payload: bytes) -> None:
     member = tarfile.TarInfo(name)
     member.size = len(payload)
@@ -438,7 +468,6 @@ def test_three_protein_fixture_executes_all_ten_production_stages(tmp_path: Path
     assert run_pipeline(
         config,
         project_root=project_root,
-        run_preflight_checks=False,
         command_runner=runner,
     ) == 0
     assert runner.executed == [
@@ -463,6 +492,10 @@ def test_three_protein_fixture_executes_all_ten_production_stages(tmp_path: Path
     ))
     preflight = json.loads((tmp_path / "manifests/preflight.json").read_text())
     assert {"schema_version", "status", "checks", "scope", "argv"} <= preflight.keys()
+    preflight_stage = json.loads(
+        (tmp_path / "manifests/stages/preflight.json").read_text()
+    )
+    assert preflight["argv"] == preflight_stage["argv"]
     proteins = pd.read_csv(
         tmp_path / "data/work/trrosetta/tables/proteins.tsv", sep="\t"
     )
@@ -655,11 +688,31 @@ def test_downstream_and_resume_reject_tampered_or_incomplete_producer_manifests(
         path for path in store.glob("*.json")
         if json.loads(path.read_text()).get("model_name") == "esm2_t33_650M_UR50D"
     )
+    original_record = record.read_bytes()
     record.write_text("{}\n", encoding="utf-8")
     assert run_pipeline(
         config, project_root=project_root, from_stage="analyze", to_stage="analyze",
         command_runner=forbidden, run_preflight_checks=True,
     ) == 2
+
+    record.write_bytes(original_record)
+
+    stages = {stage.name: stage for stage in build_stages(config, project_root=project_root)}
+    mixed_ranges = (
+        ("prepare", "mmseqs-uniref50", ("download-trrosetta", "download-uniref")),
+        ("dca", "analyze", ("prepare", "mmseqs-uniref90", "esm2-650m")),
+    )
+    for from_stage, to_stage, producer_names in mixed_ranges:
+        for producer_name in producer_names:
+            output = stages[producer_name].outputs[0]
+            original = output.read_bytes()
+            output.write_bytes(original + b"tampered\n")
+            assert run_pipeline(
+                config, project_root=project_root,
+                from_stage=from_stage, to_stage=to_stage,
+                command_runner=forbidden, run_preflight_checks=True,
+            ) == 2
+            output.write_bytes(original)
 
 
 def test_resume_reexecutes_failed_stage_and_downstream(tmp_path: Path):

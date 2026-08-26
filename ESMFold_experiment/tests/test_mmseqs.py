@@ -805,3 +805,18 @@ def test_proxy_publication_rejects_status_metric_contract_violations(
         paths.append(path)
     with pytest.raises(ValueError, match="metric contract"):
         publish_proxy_ood_summary(paths[0], paths[1], .3, tmp_path / "out.tsv")
+
+
+@pytest.mark.parametrize("selected_target", [float("nan"), pd.NA, "", "  ", 123])
+def test_hit_selected_target_must_be_a_nonempty_string(selected_target):
+    from esmfold_experiment.mmseqs import validate_summary_metric_contract
+
+    summary = pd.DataFrame([{
+        "query": "q1", "status": "hit", "hit_count": 1,
+        "max_identity_primary": .4, "max_identity_all": .4,
+        "selected_target": selected_target, "selected_identity": .4,
+        "selected_qcov": .9, "selected_tcov": .9, "selected_alnlen": 4,
+        "selected_evalue": 1e-10, "selected_bits": 20,
+    }])
+    with pytest.raises(ValueError, match="metric contract"):
+        validate_summary_metric_contract(summary, "fixture")
