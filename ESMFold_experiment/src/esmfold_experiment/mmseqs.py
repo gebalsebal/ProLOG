@@ -530,9 +530,11 @@ def _trusted_source_sha256(source: Path, manifests_root: Path) -> Optional[str]:
                 raise ValueError(
                     f"invalid download provenance at line {line_number}"
                 ) from error
+            final_path = record.get("final_path")
             if (
                 record.get("checksum_algorithm", "").lower() == "sha256"
-                and Path(record.get("final_path", "")).resolve() == source
+                and final_path
+                and Path(final_path).resolve() == source
             ):
                 checksum = str(record.get("checksum", "")).lower()
                 try:
@@ -831,6 +833,16 @@ def publish_proxy_ood_summary(
 
     summary50 = pd.read_csv(Path(uniref50_summary), sep="\t")
     summary90 = pd.read_csv(Path(uniref90_summary), sep="\t")
+    terminal = {"hit", "no_valid_hit", "no_primary_hit"}
+    for name, summary in (("UniRef50", summary50), ("UniRef90", summary90)):
+        if summary.empty:
+            raise ValueError(f"{name} summary must be non-empty")
+        if "query" not in summary or summary["query"].astype(str).duplicated().any():
+            raise ValueError(f"{name} query IDs must be unique")
+        if "status" not in summary or not set(summary["status"].astype(str)).issubset(terminal):
+            raise ValueError(f"{name} summary must contain terminal valid statuses")
+    if set(summary50["query"].astype(str)) != set(summary90["query"].astype(str)):
+        raise ValueError("UniRef50 and UniRef90 query sets must be identical")
     _write_ood_summary(summary50, summary90, identity_threshold, destination)
 
 

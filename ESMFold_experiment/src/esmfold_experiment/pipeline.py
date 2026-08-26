@@ -13,8 +13,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
+import pandas as pd
+
 from esmfold_experiment.config import load_config
 from esmfold_experiment.io import atomic_write_json
+
+
+ESM_TERMINAL_STATUSES = {
+    "ok", "missing_structure_truth", "unsupported_length", "contact_oom", "ppl_oom",
+}
+DCA_TERMINAL_STATUSES = {
+    "ok", "dca_insufficient_depth", "no_valid_long_range_pairs",
+}
 
 
 STAGE_NAMES = (
@@ -38,6 +48,8 @@ class Stage:
     argv: tuple[str, ...]
     outputs: tuple[Path, ...]
     forwards_resume: bool = False
+    model_name: Optional[str] = None
+    record_store: Optional[Path] = None
 
     @property
     def interpreter(self) -> str:
@@ -158,7 +170,19 @@ def build_stages(
         ),
     )
     return tuple(
-        Stage(name=name, order=order, argv=tuple(argv), outputs=tuple(Path(path).resolve() for path in outputs), forwards_resume=forwards_resume)
+        Stage(
+            name=name, order=order, argv=tuple(argv),
+            outputs=tuple(Path(path).resolve() for path in outputs),
+            forwards_resume=forwards_resume,
+            model_name={
+                "esm2-150m": "esm2_t30_150M_UR50D",
+                "esm2-650m": "esm2_t33_650M_UR50D",
+            }.get(name),
+            record_store=(
+                esm_output.with_name(f"{esm_output.name}.records")
+                if name.startswith("esm2-") else None
+            ),
+        )
         for order, (name, argv, outputs, forwards_resume) in enumerate(definitions)
     )
 
@@ -207,9 +231,38 @@ def _git_provenance(root: Path) -> Mapping[str, Any]:
         return {"revision": None, "dirty": None}
 
 
-def _output_records(outputs: Sequence[Path]) -> list[Mapping[str, Any]]:
+def _esm_model_output_record(stage: Stage) -> Mapping[str, Any]:
+    if stage.model_name is None or stage.record_store is None:
+        raise ValueError("ESM stage lacks model-scoped record-store metadata")
     records = []
-    for output in outputs:
+    for path in sorted(stage.record_store.glob("*.json")):
+        row = json.loads(path.read_text(encoding="utf-8"))
+        if row.get("model_name") != stage.model_name:
+            continue
+        protein_id = str(row.get("protein_id", ""))
+        status = str(row.get("status", ""))
+        if not protein_id or status not in ESM_TERMINAL_STATUSES:
+            raise ValueError(f"invalid authoritative ESM record: {path}")
+        records.append((protein_id, _sha256(path)))
+    if not records or len({protein_id for protein_id, _ in records}) != len(records):
+        raise ValueError(f"{stage.name} authoritative records must be non-empty and unique")
+    digest = hashlib.sha256(
+        json.dumps(records, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return {
+        "kind": "esm-model-record-set",
+        "model_name": stage.model_name,
+        "records_directory": str(stage.record_store),
+        "record_count": len(records),
+        "sha256": digest,
+    }
+
+
+def _output_records(stage: Stage) -> list[Mapping[str, Any]]:
+    if stage.model_name is not None:
+        return [_esm_model_output_record(stage)]
+    records = []
+    for output in stage.outputs:
         if not output.is_file():
             raise FileNotFoundError(f"stage did not create expected output: {output}")
         records.append({
@@ -250,6 +303,172 @@ def _manifest_base(
 
 def _default_runner(argv: Sequence[str]) -> subprocess.CompletedProcess[Any]:
     return subprocess.run([str(value) for value in argv], check=False)
+
+
+def _normalized_argv(argv: Sequence[str]) -> list[str]:
+    return [str(value) for value in argv if str(value) != "--resume"]
+
+
+def validate_stage_manifest(
+    stage: Stage,
+    manifest_path: Path,
+    config_path: Path,
+    stages: Optional[Sequence[Stage]] = None,
+) -> bool:
+    """Validate immutable execution provenance and every recorded output digest."""
+
+    path = Path(manifest_path)
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError(f"stage manifest is missing or invalid: {path}") from error
+    if (
+        payload.get("schema_version") != 1
+        or payload.get("status") != "complete"
+        or payload.get("exit_code") != 0
+    ):
+        raise ValueError(f"{stage.name} manifest is not complete")
+    if payload.get("stage") != stage.name or payload.get("order") != stage.order:
+        raise ValueError(f"{stage.name} manifest identity mismatch")
+    config_file = Path(config_path).expanduser().resolve()
+    config_record = payload.get("config", {})
+    if (
+        config_record.get("path") != str(config_file)
+        or config_record.get("sha256") != _sha256(config_file)
+    ):
+        raise ValueError(f"{stage.name} manifest config provenance mismatch")
+    if _normalized_argv(payload.get("argv", [])) != _normalized_argv(stage.argv):
+        raise ValueError(f"{stage.name} manifest argv mismatch")
+    records = payload.get("outputs")
+    if not isinstance(records, list) or not records:
+        raise ValueError(f"{stage.name} manifest has no validated outputs")
+    if stage.model_name is None:
+        recorded_paths = [Path(str(record.get("path", ""))).resolve() for record in records]
+        if len(recorded_paths) != len(set(recorded_paths)) or set(recorded_paths) != set(stage.outputs):
+            raise ValueError(f"{stage.name} manifest does not record its expected outputs")
+    for record in records:
+        if record.get("kind") == "esm-model-record-set":
+            if dict(record) != dict(_esm_model_output_record(stage)):
+                raise ValueError(f"{stage.name} model-scoped record digest mismatch")
+            continue
+        output = Path(str(record.get("path", "")))
+        if (
+            not output.is_file()
+            or record.get("size") != output.stat().st_size
+            or record.get("sha256") != _sha256(output)
+        ):
+            raise ValueError(f"{stage.name} output digest mismatch: {output}")
+    if stages is not None and stage.name in VALIDATOR_REGISTRY:
+        VALIDATOR_REGISTRY[stage.name](stage, stages)
+    return True
+
+
+def _stage_by_name(stages: Sequence[Stage], name: str) -> Stage:
+    return next(stage for stage in stages if stage.name == name)
+
+
+def _read_unique_ids(path: Path, key: str, *, statuses: Optional[set[str]] = None) -> set[str]:
+    frame = pd.read_csv(path, sep="\t", dtype={key: str})
+    if frame.empty or key not in frame or frame[key].astype(str).duplicated().any():
+        raise ValueError(f"{path} must have non-empty unique {key}")
+    if statuses is not None:
+        if "status" not in frame or not set(frame["status"].astype(str)).issubset(statuses):
+            raise ValueError(f"{path} contains non-terminal status")
+    return set(frame[key].astype(str))
+
+
+def _jsonl_rows(path: Path) -> list[Mapping[str, Any]]:
+    rows = [
+        json.loads(line)
+        for line in Path(path).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    if not rows:
+        raise ValueError(f"{path} must be non-empty")
+    return rows
+
+
+def validate_stage_semantics(stage: Stage, stages: Sequence[Stage]) -> bool:
+    """Validate scientific cardinality/completeness contracts for a completed stage."""
+
+    terminal_table = {"ok", "partial", "failed"}
+    prepare = _stage_by_name(stages, "prepare")
+    proteins_path, structures_path, msa_path = prepare.outputs
+    if stage.name == "prepare":
+        proteins = _read_unique_ids(proteins_path, "protein_id", statuses=terminal_table)
+        if _read_unique_ids(structures_path, "protein_id", statuses=terminal_table) != proteins:
+            raise ValueError("structure cohort IDs do not exactly match proteins")
+        if _read_unique_ids(msa_path, "protein_id", statuses=terminal_table) != proteins:
+            raise ValueError("MSA cohort IDs do not exactly match proteins")
+        return True
+    if stage.order < prepare.order:
+        return True
+    proteins = _read_unique_ids(proteins_path, "protein_id", statuses=terminal_table)
+    if stage.name.startswith("mmseqs-"):
+        summary = stage.outputs[0]
+        ids = _read_unique_ids(
+            summary, "query", statuses={"hit", "no_valid_hit", "no_primary_hit"}
+        )
+        if ids != proteins:
+            raise ValueError(f"{stage.name} query set is incomplete")
+        if stage.name == "mmseqs-uniref90":
+            combined = pd.read_csv(stage.outputs[1], sep="\t", dtype={"query": str})
+            if (
+                combined.empty
+                or combined["query"].astype(str).duplicated().any()
+                or set(combined["query"].astype(str)) != proteins
+            ):
+                raise ValueError("combined MMseqs query set is incomplete")
+        return True
+    if stage.model_name is not None:
+        record = _esm_model_output_record(stage)
+        if int(record["record_count"]) != len(proteins):
+            raise ValueError(f"{stage.name} model record set is incomplete")
+        return True
+    if stage.name == "dca":
+        rows = _jsonl_rows(stage.outputs[0])
+        ids = [str(row.get("protein_id", "")) for row in rows]
+        if len(ids) != len(set(ids)) or set(ids) != proteins:
+            raise ValueError("DCA protein set is incomplete")
+        if any(not isinstance(row.get("evolutionary_signal"), Mapping) for row in rows):
+            raise ValueError("DCA row lacks terminal status")
+        statuses = {
+            str(row.get("evolutionary_signal", {}).get("status", ""))
+            for row in rows
+            if isinstance(row.get("evolutionary_signal"), Mapping)
+        }
+        if len(statuses) == 0 or not statuses.issubset(DCA_TERMINAL_STATUSES):
+            raise ValueError("DCA row lacks terminal status")
+        return True
+    if stage.name == "analyze":
+        pairs = pd.read_csv(stage.outputs[1], sep="\t", dtype={"protein_id": str})
+        expected = {
+            (protein_id, model)
+            for protein_id in proteins
+            for model in ("esm2_t30_150M_UR50D", "esm2_t33_650M_UR50D")
+        }
+        observed = set(zip(pairs["protein_id"].astype(str), pairs["model_name"].astype(str)))
+        if len(pairs) != len(expected) or observed != expected:
+            raise ValueError("analysis model-pair table is incomplete")
+        if (
+            "status" not in pairs
+            or pairs["status"].isna().any()
+            or not set(pairs["status"].astype(str)).issubset(ESM_TERMINAL_STATUSES)
+        ):
+            raise ValueError("analysis model-pair status is incomplete")
+        return True
+    return True
+
+
+VALIDATOR_REGISTRY = {
+    "prepare": validate_stage_semantics,
+    "mmseqs-uniref50": validate_stage_semantics,
+    "mmseqs-uniref90": validate_stage_semantics,
+    "esm2-150m": validate_stage_semantics,
+    "esm2-650m": validate_stage_semantics,
+    "dca": validate_stage_semantics,
+    "analyze": validate_stage_semantics,
+}
 
 
 def required_paths_for_range(
@@ -374,10 +593,12 @@ def run_preflight(
             except json.JSONDecodeError:
                 software[str(interpreter)] = {"raw": stdout}
 
+    mmseqs_required = any(name.startswith("mmseqs-") for name in environment_scope)
     mmseqs = config.mmseqs.binary
     mmseqs_exists = mmseqs.is_file() and os.access(mmseqs, os.X_OK)
-    record("mmseqs-binary", mmseqs_exists, path=str(mmseqs))
-    if mmseqs_exists:
+    if mmseqs_required:
+        record("mmseqs-binary", mmseqs_exists, path=str(mmseqs))
+    if mmseqs_required and mmseqs_exists:
         result = runner((str(mmseqs), "version"))
         observed = str(getattr(result, "stdout", "") or "").strip()
         pin_file = root / "configs/mmseqs-18-8cc5c.json"
@@ -412,6 +633,19 @@ def run_preflight(
         hardware["cuda"] = cuda
 
     status = "ok" if all(check["ok"] for check in checks) else "failed"
+    python_environments = ["general"]
+    if any(name.startswith("esm2-") for name in environment_scope):
+        python_environments.append("esm")
+    if "dca" in environment_scope or "analyze" in environment_scope:
+        python_environments.append("dca")
+    preflight_argv = [
+        str(normal), "-m", "esmfold_experiment.pipeline", "preflight",
+        "--config", str(config_file),
+    ]
+    if from_stage is not None:
+        preflight_argv.extend(["--from-stage", from_stage])
+    if to_stage is not None:
+        preflight_argv.extend(["--to-stage", to_stage])
     payload = {
         "schema_version": 1,
         "status": status,
@@ -419,6 +653,12 @@ def run_preflight(
         "from_stage": from_stage or STAGE_NAMES[0],
         "to_stage": to_stage or STAGE_NAMES[-1],
         "selected_stages": list(selected),
+        "scope": {
+            "python_environments": python_environments,
+            "mmseqs": mmseqs_required,
+            "cuda": any(name.startswith("esm2-") for name in environment_scope),
+        },
+        "argv": preflight_argv,
         "checked_at": _utc_now(),
         "minimum_free_gib": config.runtime.minimum_free_gib,
         "checks": checks,
@@ -428,6 +668,35 @@ def run_preflight(
     }
     atomic_write_json(payload, config.paths.manifests_root / "preflight.json")
     return 0 if status == "ok" else 1
+
+
+def validate_manifests_for_run(
+    stages: Sequence[Stage],
+    config_path: Path,
+    manifests_root: Path,
+    *,
+    from_stage: Optional[str],
+    resume: bool,
+) -> bool:
+    """Reject stale producer state before a downstream or resumed execution."""
+
+    start = STAGE_NAMES.index(from_stage or STAGE_NAMES[0])
+    required = list(stages[1:start])
+    if resume:
+        seen_gap = False
+        for stage in stages[1:]:
+            manifest = Path(manifests_root) / "stages" / f"{stage.name}.json"
+            if not manifest.exists():
+                seen_gap = True
+                continue
+            if seen_gap:
+                raise ValueError("resume manifests are not a contiguous completed prefix")
+            if stage not in required:
+                required.append(stage)
+    for stage in required:
+        manifest = Path(manifests_root) / "stages" / f"{stage.name}.json"
+        validate_stage_manifest(stage, manifest, config_path, stages)
+    return True
 
 
 def run_pipeline(
@@ -448,6 +717,16 @@ def run_pipeline(
     config = load_config(config_file)
     selected_names = select_stages(from_stage, to_stage)
     selected = set(selected_names)
+    all_stages = build_stages(config_file, project_root=root, resume=resume)
+    if run_preflight_checks and not dry_run:
+        try:
+            validate_manifests_for_run(
+                all_stages, config_file, config.paths.manifests_root,
+                from_stage=from_stage, resume=resume,
+            )
+        except ValueError as error:
+            print(str(error))
+            return 2
     if run_preflight_checks and not dry_run and "preflight" not in selected:
         preflight_exit = run_preflight(
             config_file, project_root=root, from_stage=from_stage,
@@ -455,11 +734,14 @@ def run_pipeline(
         )
         if preflight_exit != 0:
             return preflight_exit
-    stages = [stage for stage in build_stages(config_file, project_root=root, resume=resume) if stage.name in selected]
+    stages = [stage for stage in all_stages if stage.name in selected]
     runner = command_runner or _default_runner
     manifest_root = config.paths.manifests_root / "stages"
 
     for stage in stages:
+        if dry_run:
+            print(render_argv(stage.argv))
+            continue
         manifest_path = manifest_root / f"{stage.name}.json"
         started = _utc_now()
         payload = _manifest_base(
@@ -467,11 +749,6 @@ def run_pipeline(
             started_at=started, root=root,
         )
         atomic_write_json(payload, manifest_path)
-        if dry_run:
-            print(render_argv(stage.argv))
-            payload.update(status="dry-run", ended_at=_utc_now(), exit_code=0)
-            atomic_write_json(payload, manifest_path)
-            continue
         try:
             if stage.name == "preflight" and run_preflight_checks:
                 exit_code = run_preflight(
@@ -489,7 +766,7 @@ def run_pipeline(
             atomic_write_json(payload, manifest_path)
             return exit_code
         try:
-            outputs = _output_records(stage.outputs)
+            outputs = _output_records(stage)
         except OSError as error:
             payload.update(status="failed", ended_at=_utc_now(), exit_code=1, error=str(error))
             atomic_write_json(payload, manifest_path)

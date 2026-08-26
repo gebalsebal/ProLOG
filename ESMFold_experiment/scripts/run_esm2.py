@@ -3,14 +3,18 @@
 
 import argparse
 import gc
+import hashlib
 from pathlib import Path
 from typing import Optional
 
+import numpy as np
 import pandas as pd
 
 from esmfold_experiment.config import load_config
 from esmfold_experiment.esm2 import (
+    Esm2Provenance,
     Esm2RunSettings,
+    LoadedEsm2,
     compact_esm2_records,
     configure_determinism,
     load_released_esm2,
@@ -28,11 +32,75 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--model", action="append", dest="models")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--device", default="cuda")
+    parser.add_argument("--fixture-mode", action="store_true")
+    parser.add_argument(
+        "--backend", choices=("released", "deterministic-fixture"), default="released"
+    )
     parser.add_argument("--position-batch-size", type=int)
     parser.add_argument("--minimum-position-batch-size", type=int)
     parser.add_argument("--ppl-oom-retry-limit", type=int)
     parser.add_argument("--resume", action="store_true")
     return parser
+
+
+class _FixtureAlphabet:
+    cls_idx = 0
+    padding_idx = 1
+    eos_idx = 2
+    mask_idx = 3
+
+    def get_batch_converter(self):
+        def convert(records):
+            labels = [record[0] for record in records]
+            sequences = [record[1] for record in records]
+            encoded = [
+                [self.cls_idx, *range(4, 4 + len(sequence)), self.eos_idx]
+                for sequence in sequences
+            ]
+            return labels, sequences, np.asarray(encoded, dtype=np.int64)
+
+        return convert
+
+
+class _FixtureModel:
+    cls_idx = _FixtureAlphabet.cls_idx
+    padding_idx = _FixtureAlphabet.padding_idx
+    eos_idx = _FixtureAlphabet.eos_idx
+    mask_idx = _FixtureAlphabet.mask_idx
+    max_positions = 1024
+
+    def eval(self):
+        return self
+
+    def predict_contacts(self, tokens):
+        length = tokens.shape[1] - 2
+        return np.zeros((1, length, length), dtype=np.float64)
+
+    def __call__(self, tokens):
+        batch_size, token_count = tokens.shape
+        logits = np.zeros((batch_size, token_count, 64), dtype=np.float64)
+        for row in range(batch_size):
+            position = int(np.flatnonzero(tokens[row] == _FixtureAlphabet.mask_idx)[0])
+            logits[row, position, position + 3] = 2.0
+        return {"logits": logits}
+
+
+def _fixture_backend(model_name: str) -> tuple[LoadedEsm2, Esm2Provenance]:
+    digest = hashlib.sha256(
+        f"deterministic-fixture:{model_name}".encode()
+    ).hexdigest()
+    return (
+        LoadedEsm2(model=_FixtureModel(), alphabet=_FixtureAlphabet(), device="cpu"),
+        Esm2Provenance(
+            fair_esm_version="deterministic-fixture",
+            torch_version="none",
+            cuda_version="",
+            checkpoint_url="fixture://deterministic",
+            checkpoint_sha256=digest,
+            contact_head_sha256=digest,
+            code_version=digest,
+        ),
+    )
 
 
 def _require_cuda(device: str) -> None:
@@ -49,6 +117,10 @@ def _require_cuda(device: str) -> None:
 
 def main(argv: Optional[list[str]] = None) -> None:
     args = _parser().parse_args(argv)
+    if args.backend == "deterministic-fixture" and not args.fixture_mode:
+        _parser().error("--backend deterministic-fixture requires --fixture-mode")
+    if args.fixture_mode and args.backend != "deterministic-fixture":
+        _parser().error("--fixture-mode requires --backend deterministic-fixture")
     config = load_config(args.config)
     proteins = pd.read_csv(
         args.proteins, sep="\t", dtype={"protein_id": str, "sequence": str}
@@ -82,10 +154,13 @@ def main(argv: Optional[list[str]] = None) -> None:
     _require_cuda(args.device)
 
     for model_name in models:
-        loaded = load_released_esm2(
-            model_name, device=args.device, cache_root=config.esm2.model_cache
-        )
-        provenance = loaded_provenance(model_name, config.esm2.model_cache)
+        if args.backend == "deterministic-fixture":
+            loaded, provenance = _fixture_backend(model_name)
+        else:
+            loaded = load_released_esm2(
+                model_name, device=args.device, cache_root=config.esm2.model_cache
+            )
+            provenance = loaded_provenance(model_name, config.esm2.model_cache)
         rows = run_esm2_records(
             proteins=proteins,
             structures=structures,

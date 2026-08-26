@@ -740,3 +740,33 @@ def test_top_level_rejects_mismatched_trusted_source_sha256(tmp_path: Path) -> N
 
     with pytest.raises(ValueError, match="trusted source SHA-256"):
         _run_top_level(tmp_path, executable, fasta50, fasta90, resume=True)
+
+
+@pytest.mark.parametrize(
+    ("rows50", "rows90", "message"),
+    [
+        ([], [{"query": "q1", "status": "hit", "max_identity_primary": .4}], "non-empty"),
+        ([{"query": "q1", "status": "hit", "max_identity_primary": .4}] * 2,
+         [{"query": "q1", "status": "hit", "max_identity_primary": .4}], "unique"),
+        ([{"query": "q1", "status": "failed", "max_identity_primary": None}],
+         [{"query": "q1", "status": "hit", "max_identity_primary": .4}], "terminal"),
+        ([{"query": "q1", "status": "hit", "max_identity_primary": .4}],
+         [{"query": "q2", "status": "hit", "max_identity_primary": .4}], "identical"),
+    ],
+)
+def test_proxy_publication_rejects_incomplete_database_summaries(
+    tmp_path: Path, rows50, rows90, message: str,
+):
+    from esmfold_experiment.mmseqs import publish_proxy_ood_summary
+
+    paths = []
+    for name, rows in (("uniref50", rows50), ("uniref90", rows90)):
+        path = tmp_path / f"{name}.tsv"
+        pd.DataFrame(rows, columns=["query", "status", "max_identity_primary"]).to_csv(
+            path, sep="\t", index=False
+        )
+        paths.append(path)
+    output = tmp_path / "combined.tsv"
+    with pytest.raises(ValueError, match=message):
+        publish_proxy_ood_summary(paths[0], paths[1], .3, output)
+    assert not output.exists()
