@@ -285,13 +285,13 @@ def _git_provenance(
             except ValueError:
                 continue
             if relative != Path("."):
-                status_argv.append(f":(exclude,top){relative.as_posix()}")
+                status_argv.append(f":(exclude,top,literal){relative.as_posix()}")
         dirty = bool(subprocess.run(
             status_argv,
             check=True,
             capture_output=True,
-            text=True,
-        ).stdout.strip())
+            text=False,
+        ).stdout)
         return {"revision": revision, "dirty": dirty}
     except (OSError, subprocess.SubprocessError):
         return {"revision": None, "dirty": None}

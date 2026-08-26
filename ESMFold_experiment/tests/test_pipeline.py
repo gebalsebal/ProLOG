@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+import os
 import subprocess
 import sys
 import tarfile
@@ -279,6 +280,50 @@ def test_git_provenance_ignores_only_configured_runtime_roots(tmp_path: Path):
     (repo / "source.py").write_text("VALUE = 1\n", encoding="utf-8")
     (repo / "unrelated.py").write_text("VALUE = 3\n", encoding="utf-8")
     assert _git_provenance(repo, (manifests, results, external))["dirty"] is True
+
+
+@pytest.mark.parametrize(
+    ("runtime_name", "sibling_name"),
+    [("*", "sibling.py"), ("?", "x"), ("[ab]", "a"), ("\\", "sibling.py")],
+)
+def test_git_provenance_treats_runtime_pathspec_as_literal(
+    tmp_path: Path,
+    runtime_name: str,
+    sibling_name: str,
+):
+    repo = tmp_path / "repo"
+    runtime = repo / "runtime" / runtime_name
+    runtime.mkdir(parents=True)
+    output = runtime / "output.json"
+    sibling = repo / "runtime" / sibling_name
+    output.write_text("{}\n", encoding="utf-8")
+    sibling.write_text("VALUE = 1\n", encoding="utf-8")
+    _initialize_git_repository(repo)
+
+    output.write_text('{"status":"complete"}\n', encoding="utf-8")
+    assert _git_provenance(repo, (runtime,))["dirty"] is False
+    output.write_text("{}\n", encoding="utf-8")
+    sibling.write_text("VALUE = 2\n", encoding="utf-8")
+    assert _git_provenance(repo, (runtime,))["dirty"] is True
+
+
+def test_preflight_provenance_handles_non_utf8_untracked_filename(tmp_path: Path):
+    config = _write_config(tmp_path)
+    _install_fake_runtimes(tmp_path)
+    (tmp_path / "source.py").write_text("VALUE = 1\n", encoding="utf-8")
+    revision = _initialize_git_repository(tmp_path)
+    filename = os.fsencode(tmp_path) + b"/unrelated-\xff.py"
+    descriptor = os.open(filename, os.O_WRONLY | os.O_CREAT, 0o644)
+    os.write(descriptor, b"VALUE = 2\n")
+    os.close(descriptor)
+
+    assert run_preflight(
+        config, project_root=tmp_path,
+        from_stage="download-trrosetta", to_stage="download-uniref",
+        command_runner=_successful_probe,
+    ) == 0
+    payload = json.loads((tmp_path / "manifests/preflight.json").read_text())
+    assert payload["git"] == {"revision": revision, "dirty": True}
 
 
 def test_stage_and_preflight_share_runtime_exclusion_policy(tmp_path: Path):
