@@ -1,0 +1,38 @@
+{
+  "argv": [
+    "/home/tmluser2/Protein/ESMFold_experiment/.venv/bin/python",
+    "-m",
+    "esmfold_experiment.pipeline",
+    "preflight",
+    "--config",
+    "/home/tmluser2/Protein/ESMFold_experiment/configs/experiment1.yaml"
+  ],
+  "config": {
+    "path": "/home/tmluser2/Protein/ESMFold_experiment/configs/experiment1.yaml",
+    "sha256": "5d67cf8f6019cf8e49e57a71ce2b5a292a52a9330cf70a266e4db0bb1c24fee3"
+  },
+  "dry_run": false,
+  "ended_at": "2026-08-26T03:46:28.678968Z",
+  "exit_code": 0,
+  "git": {
+    "dirty": false,
+    "revision": "2268f2187fe89e9a47cf7f4828743c49f1573f49"
+  },
+  "interpreter": "/home/tmluser2/Protein/ESMFold_experiment/.venv/bin/python",
+  "order": 0,
+  "outputs": [
+    {
+      "path": "/home/tmluser2/Protein/ESMFold_experiment/manifests/preflight.json",
+      "sha256": "f459b16621b45d9ccec3f9c8ade96922fa48c75805f9103817c2978a0d5c6c6a",
+      "size": 5428
+    }
+  ],
+  "resume": true,
+  "schema_version": 1,
+  "software": {
+    "python": "/home/tmluser2/Protein/ESMFold_experiment/.venv/bin/python"
+  },
+  "stage": "preflight",
+  "started_at": "2026-08-26T03:46:24.867608Z",
+  "status": "complete"
+}

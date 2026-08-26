@@ -1,0 +1,32 @@
+{
+  "argv": [
+    "/home/tmluser2/Protein/ESMFold_experiment/.venv/bin/python",
+    "/home/tmluser2/Protein/ESMFold_experiment/scripts/download_data.py",
+    "--config",
+    "/home/tmluser2/Protein/ESMFold_experiment/configs/experiment1.yaml",
+    "--dataset",
+    "uniref"
+  ],
+  "config": {
+    "path": "/home/tmluser2/Protein/ESMFold_experiment/configs/experiment1.yaml",
+    "sha256": "5d67cf8f6019cf8e49e57a71ce2b5a292a52a9330cf70a266e4db0bb1c24fee3"
+  },
+  "dry_run": false,
+  "ended_at": null,
+  "exit_code": null,
+  "git": {
+    "dirty": false,
+    "revision": "2268f2187fe89e9a47cf7f4828743c49f1573f49"
+  },
+  "interpreter": "/home/tmluser2/Protein/ESMFold_experiment/.venv/bin/python",
+  "order": 2,
+  "outputs": [],
+  "resume": true,
+  "schema_version": 1,
+  "software": {
+    "python": "/home/tmluser2/Protein/ESMFold_experiment/.venv/bin/python"
+  },
+  "stage": "download-uniref",
+  "started_at": "2026-08-26T03:53:24.856235Z",
+  "status": "running"
+}

@@ -26,7 +26,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = _parser().parse_args(argv)
     return run_pipeline(
         args.config,
-        project_root=PROJECT_ROOT,
+        root_path=PROJECT_ROOT,
         from_stage=args.from_stage,
         to_stage=args.to_stage,
         resume=args.resume,

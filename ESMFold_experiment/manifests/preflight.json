@@ -1,0 +1,230 @@
+{
+  "argv": [
+    "/home/tmluser2/Protein/ESMFold_experiment/.venv/bin/python",
+    "-m",
+    "esmfold_experiment.pipeline",
+    "preflight",
+    "--config",
+    "/home/tmluser2/Protein/ESMFold_experiment/configs/experiment1.yaml"
+  ],
+  "checked_at": "2026-08-26T03:46:28.582140Z",
+  "checks": [
+    {
+      "name": "write-permission",
+      "ok": true,
+      "path": "/home/nas/ESMFold_experiment/data"
+    },
+    {
+      "name": "write-permission",
+      "ok": true,
+      "path": "/home/tmluser2/Protein/ESMFold_experiment/results"
+    },
+    {
+      "name": "write-permission",
+      "ok": true,
+      "path": "/home/tmluser2/Protein/ESMFold_experiment/manifests"
+    },
+    {
+      "name": "write-permission",
+      "ok": true,
+      "path": "/home/nas/ESMFold_experiment/models"
+    },
+    {
+      "free_gib": 14270.897453308105,
+      "name": "free-disk",
+      "ok": true,
+      "path": "/home/nas/ESMFold_experiment/data",
+      "reserve_gib": 8.0
+    },
+    {
+      "modules": [
+        "numpy",
+        "pandas",
+        "yaml",
+        "esmfold_experiment"
+      ],
+      "name": "interpreter",
+      "ok": true,
+      "path": "/home/tmluser2/Protein/ESMFold_experiment/.venv/bin/python"
+    },
+    {
+      "interpreter": "/home/tmluser2/Protein/ESMFold_experiment/.venv/bin/python",
+      "modules": [
+        "numpy",
+        "pandas",
+        "yaml",
+        "esmfold_experiment"
+      ],
+      "name": "python-imports",
+      "ok": true,
+      "stderr": ""
+    },
+    {
+      "modules": [
+        "torch",
+        "esm"
+      ],
+      "name": "interpreter",
+      "ok": true,
+      "path": "/home/tmluser2/Protein/ESMFold_experiment/.venv-esm2/bin/python"
+    },
+    {
+      "interpreter": "/home/tmluser2/Protein/ESMFold_experiment/.venv-esm2/bin/python",
+      "modules": [
+        "torch",
+        "esm"
+      ],
+      "name": "python-imports",
+      "ok": true,
+      "stderr": ""
+    },
+    {
+      "modules": [
+        "numpy",
+        "scipy",
+        "pydca"
+      ],
+      "name": "interpreter",
+      "ok": true,
+      "path": "/home/tmluser2/Protein/ESMFold_experiment/.venv-dca/bin/python"
+    },
+    {
+      "interpreter": "/home/tmluser2/Protein/ESMFold_experiment/.venv-dca/bin/python",
+      "modules": [
+        "numpy",
+        "scipy",
+        "pydca"
+      ],
+      "name": "python-imports",
+      "ok": true,
+      "stderr": ""
+    },
+    {
+      "name": "mmseqs-binary",
+      "ok": true,
+      "path": "/home/tmluser2/Protein/ESMFold_experiment/.tools/mmseqs-18-8cc5c/mmseqs/bin/mmseqs"
+    },
+    {
+      "expected": "8cc5ce367b5638c4306c2d7cfc652dd099a4643f",
+      "name": "mmseqs-version",
+      "observed": "8cc5ce367b5638c4306c2d7cfc652dd099a4643f",
+      "ok": true
+    },
+    {
+      "available": true,
+      "device_count": 2,
+      "devices": [
+        {
+          "capability": [
+            12,
+            0
+          ],
+          "index": 0,
+          "memory_bytes": 101976440832,
+          "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition"
+        },
+        {
+          "capability": [
+            12,
+            0
+          ],
+          "index": 1,
+          "memory_bytes": 101976440832,
+          "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition"
+        }
+      ],
+      "name": "cuda",
+      "ok": true
+    }
+  ],
+  "config": {
+    "path": "/home/tmluser2/Protein/ESMFold_experiment/configs/experiment1.yaml",
+    "sha256": "5d67cf8f6019cf8e49e57a71ce2b5a292a52a9330cf70a266e4db0bb1c24fee3"
+  },
+  "from_stage": "preflight",
+  "git": {
+    "dirty": false,
+    "revision": "2268f2187fe89e9a47cf7f4828743c49f1573f49"
+  },
+  "hardware": {
+    "cuda": {
+      "available": true,
+      "device_count": 2,
+      "devices": [
+        {
+          "capability": [
+            12,
+            0
+          ],
+          "index": 0,
+          "memory_bytes": 101976440832,
+          "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition"
+        },
+        {
+          "capability": [
+            12,
+            0
+          ],
+          "index": 1,
+          "memory_bytes": 101976440832,
+          "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition"
+        }
+      ]
+    }
+  },
+  "minimum_free_gib": 8.0,
+  "schema_version": 1,
+  "scope": {
+    "cuda": true,
+    "mmseqs": true,
+    "python_environments": [
+      "general",
+      "esm",
+      "dca"
+    ]
+  },
+  "selected_stages": [
+    "preflight",
+    "download-trrosetta",
+    "download-uniref",
+    "prepare",
+    "mmseqs-uniref50",
+    "mmseqs-uniref90",
+    "esm2-150m",
+    "esm2-650m",
+    "dca",
+    "analyze"
+  ],
+  "software": {
+    "/home/tmluser2/Protein/ESMFold_experiment/.venv-dca/bin/python": {
+      "modules": {
+        "numpy": "1.26.4",
+        "pydca": null,
+        "scipy": "1.11.4"
+      },
+      "python": "3.10.20"
+    },
+    "/home/tmluser2/Protein/ESMFold_experiment/.venv-esm2/bin/python": {
+      "modules": {
+        "esm": "2.0.0",
+        "torch": "2.7.1+cu128"
+      },
+      "python": "3.11.15"
+    },
+    "/home/tmluser2/Protein/ESMFold_experiment/.venv/bin/python": {
+      "modules": {
+        "esmfold_experiment": null,
+        "numpy": "2.4.6",
+        "pandas": "3.0.5",
+        "yaml": "6.0.3"
+      },
+      "python": "3.11.15"
+    },
+    "mmseqs": {
+      "path": "/home/tmluser2/Protein/ESMFold_experiment/.tools/mmseqs-18-8cc5c/mmseqs/bin/mmseqs",
+      "version": "8cc5ce367b5638c4306c2d7cfc652dd099a4643f"
+    }
+  },
+  "status": "ok",
+  "to_stage": "analyze"
+}

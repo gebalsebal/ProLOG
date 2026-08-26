@@ -1,0 +1,48 @@
+{
+  "argv": [
+    "/home/tmluser2/Protein/ESMFold_experiment/.venv/bin/python",
+    "/home/tmluser2/Protein/ESMFold_experiment/scripts/download_data.py",
+    "--config",
+    "/home/tmluser2/Protein/ESMFold_experiment/configs/experiment1.yaml",
+    "--dataset",
+    "trrosetta"
+  ],
+  "config": {
+    "path": "/home/tmluser2/Protein/ESMFold_experiment/configs/experiment1.yaml",
+    "sha256": "5d67cf8f6019cf8e49e57a71ce2b5a292a52a9330cf70a266e4db0bb1c24fee3"
+  },
+  "dry_run": false,
+  "ended_at": "2026-08-26T03:53:24.854690Z",
+  "exit_code": 0,
+  "git": {
+    "dirty": false,
+    "revision": "2268f2187fe89e9a47cf7f4828743c49f1573f49"
+  },
+  "interpreter": "/home/tmluser2/Protein/ESMFold_experiment/.venv/bin/python",
+  "order": 1,
+  "outputs": [
+    {
+      "path": "/home/nas/ESMFold_experiment/data/raw/trrosetta/15051.tar.bz2",
+      "sha256": "cc3812105a164219916a1caf326366fb9be7716b972ec1f0d1bcdaa70d1ecdb0",
+      "size": 2093125
+    },
+    {
+      "path": "/home/nas/ESMFold_experiment/data/raw/trrosetta/pdb.tar.bz2",
+      "sha256": "b72ab0cbd8664826659f6b9d02cf86de8114af70aa980a7fa9750107a801441c",
+      "size": 797836531
+    },
+    {
+      "path": "/home/nas/ESMFold_experiment/data/raw/trrosetta/npz.tar.bz2",
+      "sha256": "008b55e50545a11aa17024e8d0de73803dc483a101ee44fe87affe86d436f087",
+      "size": 21756341825
+    }
+  ],
+  "resume": true,
+  "schema_version": 1,
+  "software": {
+    "python": "/home/tmluser2/Protein/ESMFold_experiment/.venv/bin/python"
+  },
+  "stage": "download-trrosetta",
+  "started_at": "2026-08-26T03:46:28.680530Z",
+  "status": "complete"
+}

@@ -9,15 +9,16 @@ import shlex
 import shutil
 import subprocess
 from dataclasses import dataclass
-from datetime import datetime, timezone
+
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 import pandas as pd
 import yaml
 
-from esmfold_experiment.config import load_config
+from esmfold_experiment.config import ExperimentConfig, load_config
 from esmfold_experiment.io import atomic_write_json
+from esmfold_experiment.utils import sha256, utc_now
 
 
 ESM_TERMINAL_STATUSES = {
@@ -26,7 +27,6 @@ ESM_TERMINAL_STATUSES = {
 DCA_TERMINAL_STATUSES = {
     "ok", "dca_insufficient_depth", "no_valid_long_range_pairs",
 }
-
 
 STAGE_NAMES = (
     "preflight",
@@ -73,41 +73,24 @@ class Stage:
 
 CommandRunner = Callable[[Sequence[str]], subprocess.CompletedProcess[Any]]
 
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-
-
-def _default_project_root() -> Path:
-    return Path(__file__).resolve().parents[2]
-
-
 def _argv(python: Path, script: Path, *arguments: object) -> tuple[str, ...]:
     return (str(python), str(script.resolve()), *(str(value) for value in arguments))
 
-
 def build_stages(
     config_path: Path,
+    config: ExperimentConfig,
     *,
-    project_root: Optional[Path] = None,
+    root_path: Path,
     resume: bool = False,
     from_stage: Optional[str] = None,
     to_stage: Optional[str] = None,
 ) -> tuple[Stage, ...]:
     """Build the canonical stage graph with fully resolved argv vectors."""
 
-    root = Path(project_root or _default_project_root()).resolve()
-    config_file = Path(config_path).expanduser().resolve()
-    config = load_config(config_file)
-    document = yaml.safe_load(config_file.read_text(encoding="utf-8")) or {}
+    root_path = root_path.resolve()
+
+    # fixture있으면 fixture_args를 설정하고, fixture가 없으면 빈 fixture_args를 설정
+    document = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
     fixture = document.get("fixture", {})
     fixture_enabled = isinstance(fixture, Mapping) and fixture.get("enabled") is True
     fixture_args: dict[str, tuple[str, ...]] = {name: () for name in STAGE_NAMES}
@@ -127,10 +110,12 @@ def build_stages(
             "esm2-650m": ("--device", "cpu", "--fixture-mode", "--backend", "deterministic-fixture"),
             "dca": ("--fixture-mode", "--backend", "deterministic-fixture"),
         })
-    normal = root / ".venv" / "bin" / "python"
-    esm = root / ".venv-esm2" / "bin" / "python"
-    dca = root / ".venv-dca" / "bin" / "python"
-    scripts = root / "scripts"
+
+    # 가상환경 분리
+    normal = root_path / ".venv" / "bin" / "python"     # 데이터 다운로드, 전처리, MMseqs2 실행용
+    esm = root_path / ".venv-esm2" / "bin" / "python"   # ESM-2모델 추론 전용 환경
+    dca = root_path / ".venv-dca" / "bin" / "python"    # DCA 공진화 분석 및 최종 결과 시각화/통계 분석용
+    scripts = root_path / "scripts"
     data = config.paths.data_root
     work = data / "work"
     tables = work / "trrosetta" / "tables"
@@ -148,7 +133,7 @@ def build_stages(
             "preflight",
             (
                 str(normal), "-m", "esmfold_experiment.pipeline", "preflight",
-                "--config", str(config_file),
+                "--config", str(config_path),
                 *fixture_args["preflight"],
                 *(("--from-stage", from_stage) if from_stage else ()),
                 *(("--to-stage", to_stage) if to_stage else ()),
@@ -158,43 +143,43 @@ def build_stages(
         ),
         (
             "download-trrosetta",
-            _argv(normal, scripts / "download_data.py", "--config", config_file, "--dataset", "trrosetta", *fixture_args["download-trrosetta"]),
+            _argv(normal, scripts / "download_data.py", "--config", config_path, "--dataset", "trrosetta", *fixture_args["download-trrosetta"]),
             tuple(data / "raw" / "trrosetta" / name for name in ("15051.tar.bz2", "pdb.tar.bz2", "npz.tar.bz2")),
             False,
         ),
         (
             "download-uniref",
-            _argv(normal, scripts / "download_data.py", "--config", config_file, "--dataset", "uniref", *fixture_args["download-uniref"]),
+            _argv(normal, scripts / "download_data.py", "--config", config_path, "--dataset", "uniref", *fixture_args["download-uniref"]),
             (data / "raw" / "uniref" / "uniref50.fasta.gz", data / "raw" / "uniref" / "uniref90.fasta.gz"),
             False,
         ),
         (
             "prepare",
-            _argv(normal, scripts / "prepare_trrosetta.py", "--config", config_file, *fixture_args["prepare"]),
+            _argv(normal, scripts / "prepare_trrosetta.py", "--config", config_path, *fixture_args["prepare"]),
             tuple(tables / name for name in ("proteins.tsv", "structures.tsv", "msa_depth.tsv")),
             False,
         ),
         (
             "mmseqs-uniref50",
-            _argv(normal, scripts / "run_mmseqs.py", "--config", config_file, "--proteins", tables / "proteins.tsv", *resume_args(True), "--database", "uniref50"),
+            _argv(normal, scripts / "run_mmseqs.py", "--config", config_path, "--proteins", tables / "proteins.tsv", *resume_args(True), "--database", "uniref50"),
             (work / "mmseqs" / "uniref50" / "summary.tsv",),
             True,
         ),
         (
             "mmseqs-uniref90",
-            _argv(normal, scripts / "run_mmseqs.py", "--config", config_file, "--proteins", tables / "proteins.tsv", "--output", combined_mmseqs, *resume_args(True), "--database", "uniref90"),
+            _argv(normal, scripts / "run_mmseqs.py", "--config", config_path, "--proteins", tables / "proteins.tsv", "--output", combined_mmseqs, *resume_args(True), "--database", "uniref90"),
             (work / "mmseqs" / "uniref90" / "summary.tsv", combined_mmseqs),
             True,
         ),
         (
             "esm2-150m",
-            _argv(esm, scripts / "run_esm2.py", "--config", config_file, "--proteins", tables / "proteins.tsv", "--structures", tables / "structures.tsv", "--output", esm_output, *resume_args(True), *fixture_args["esm2-150m"], "--model", "esm2_t30_150M_UR50D"),
+            _argv(esm, scripts / "run_esm2.py", "--config", config_path, "--proteins", tables / "proteins.tsv", "--structures", tables / "structures.tsv", "--output", esm_output, *resume_args(True), *fixture_args["esm2-150m"], "--model", "esm2_t30_150M_UR50D"),
             (esm_output,),
             True,
         ),
         (
             "esm2-650m",
-            _argv(esm, scripts / "run_esm2.py", "--config", config_file, "--proteins", tables / "proteins.tsv", "--structures", tables / "structures.tsv", "--output", esm_output, *resume_args(True), *fixture_args["esm2-650m"], "--model", "esm2_t33_650M_UR50D"),
+            _argv(esm, scripts / "run_esm2.py", "--config", config_path, "--proteins", tables / "proteins.tsv", "--structures", tables / "structures.tsv", "--output", esm_output, *resume_args(True), *fixture_args["esm2-650m"], "--model", "esm2_t33_650M_UR50D"),
             (esm_output,),
             True,
         ),
@@ -212,6 +197,7 @@ def build_stages(
             False,
         ),
     )
+
     return tuple(
         Stage(
             name=name, order=order, argv=tuple(argv),
@@ -236,6 +222,7 @@ def select_stages(
     to_stage: Optional[str] = None,
 ) -> tuple[str, ...]:
     """Return an inclusive, dependency-ordered stage range."""
+    # 어디부터 어디까지 실행할지 선택하는 함수
 
     first = from_stage or STAGE_NAMES[0]
     last = to_stage or STAGE_NAMES[-1]
@@ -379,7 +366,7 @@ def _output_records(stage: Stage) -> list[Mapping[str, Any]]:
         records.append({
             "path": str(output.resolve()),
             "size": output.stat().st_size,
-            "sha256": _sha256(output),
+            "sha256": sha256(output),
         })
     return records
 
@@ -401,7 +388,7 @@ def _manifest_base(
         "order": stage.order,
         "argv": list(stage.argv),
         "interpreter": stage.interpreter,
-        "config": {"path": str(config_path), "sha256": _sha256(config_path)},
+        "config": {"path": str(config_path), "sha256": sha256(config_path)},
         "started_at": started_at,
         "ended_at": None,
         "exit_code": None,
@@ -448,7 +435,7 @@ def validate_stage_manifest(
     config_record = payload.get("config", {})
     if (
         config_record.get("path") != str(config_file)
-        or config_record.get("sha256") != _sha256(config_file)
+        or config_record.get("sha256") != sha256(config_file)
     ):
         raise ValueError(f"{stage.name} manifest config provenance mismatch")
     if _normalized_argv(payload.get("argv", [])) != _normalized_argv(stage.argv):
@@ -485,7 +472,7 @@ def validate_stage_manifest(
         if (
             not output.is_file()
             or record.get("size") != output.stat().st_size
-            or record.get("sha256") != _sha256(output)
+            or record.get("sha256") != sha256(output)
         ):
             raise ValueError(f"{stage.name} output digest mismatch: {output}")
     if validate_semantics and stages is not None and stage.name in VALIDATOR_REGISTRY:
@@ -610,33 +597,37 @@ VALIDATOR_REGISTRY = {
 
 def _external_dependency_names(
     stages: Sequence[Stage],
-    from_stage: Optional[str],
-    to_stage: Optional[str],
+    stage_names: tuple[str, ...],
+    selected_stages: set[str],
 ) -> tuple[str, ...]:
-    selected_names = select_stages(from_stage, to_stage)
-    selected = set(selected_names)
-    external: list[str] = []
-    for name in selected_names:
-        for dependency in _stage_by_name(stages, name).dependencies:
-            if dependency not in selected and dependency not in external:
-                external.append(dependency)
-    return tuple(external)
+    stage_map = {stage.name: stage for stage in stages}
+    external: dict[str, None] = {}
+
+    for name in stage_names:
+        stage = stage_map.get(name)
+        if stage is None:
+            raise ValueError(f"unknown stage: {name}")
+        for dependency in stage.dependencies:
+            if dependency not in selected_stages:
+                external[dependency] = None
+    return tuple(external.keys())
 
 
 def required_paths_for_range(
     config_path: Path,
+    config: ExperimentConfig,
     *,
-    project_root: Optional[Path] = None,
-    from_stage: Optional[str] = None,
-    to_stage: Optional[str] = None,
+    project_root: Path,
+    stage_names: tuple[str, ...],
+    selected_stages: set[str],
 ) -> tuple[Path, ...]:
     """Return outputs of the selected range's direct external producers."""
 
-    stages = build_stages(config_path, project_root=project_root)
+    stages = build_stages(config_path, config, root_path=project_root)
     by_name = {stage.name: stage for stage in stages}
     return tuple(
         output
-        for dependency in _external_dependency_names(stages, from_stage, to_stage)
+        for dependency in _external_dependency_names(stages, stage_names, selected_stages)
         for output in by_name[dependency].outputs
     )
 
@@ -678,7 +669,7 @@ def _nearest_existing(path: Path) -> Path:
 def run_preflight(
     config_path: Path,
     *,
-    project_root: Optional[Path] = None,
+    project_root: Path,
     from_stage: Optional[str] = None,
     to_stage: Optional[str] = None,
     command_runner: Optional[CommandRunner] = None,
@@ -686,7 +677,7 @@ def run_preflight(
 ) -> int:
     """Validate the selected run range and atomically publish preflight.json."""
 
-    root = Path(project_root or _default_project_root()).resolve()
+    root = project_root.resolve()
     config_file = Path(config_path).expanduser().resolve()
     config = load_config(config_file)
     selected = select_stages(from_stage, to_stage)
@@ -728,15 +719,16 @@ def run_preflight(
     )
 
     for path in required_paths_for_range(
-        config_file, project_root=root, from_stage=from_stage,
-        to_stage=to_stage,
+        config_file, config, project_root=root, stage_names=selected, selected_stages=set(selected)
     ):
         record("source-prerequisite", path.is_file(), path=str(path))
 
     normal = root / ".venv/bin/python"
     esm = root / ".venv-esm2/bin/python"
     dca = root / ".venv-dca/bin/python"
-    import_probes = [(normal, ("numpy", "pandas", "yaml", "esmfold_experiment"))]
+    import_probes: list[tuple[Path, tuple[str, ...]]] = [
+        (normal, ("numpy", "pandas", "yaml", "esmfold_experiment")),
+    ]
     if any(name.startswith("esm2-") for name in environment_scope):
         import_probes.append((esm, ("torch", "esm")))
     if "dca" in environment_scope or "analyze" in environment_scope:
@@ -821,7 +813,7 @@ def run_preflight(
     payload = {
         "schema_version": 1,
         "status": status,
-        "config": {"path": str(config_file), "sha256": _sha256(config_file)},
+        "config": {"path": str(config_file), "sha256": sha256(config_file)},
         "from_stage": from_stage or STAGE_NAMES[0],
         "to_stage": to_stage or STAGE_NAMES[-1],
         "selected_stages": list(selected),
@@ -831,7 +823,7 @@ def run_preflight(
             "cuda": any(name.startswith("esm2-") for name in environment_scope),
         },
         "argv": preflight_argv,
-        "checked_at": _utc_now(),
+        "checked_at": utc_now(),
         "minimum_free_gib": config.runtime.minimum_free_gib,
         "checks": checks,
         "software": software,
@@ -850,13 +842,12 @@ def validate_manifests_for_run(
     config_path: Path,
     manifests_root: Path,
     *,
-    from_stage: Optional[str],
-    to_stage: Optional[str] = None,
-    resume: bool,
+    stages_name: tuple[str, ...],
+    selected_stages: set[str]
 ) -> bool:
     """Validate only external direct producers, plus transitive manifest provenance."""
 
-    direct_dependencies = _external_dependency_names(stages, from_stage, to_stage)
+    direct_dependencies = _external_dependency_names(stages, stages_name, selected_stages)
     validation_strength: dict[str, int] = {}
 
     def validate_dependency(name: str, *, direct: bool) -> None:
@@ -885,7 +876,7 @@ def validate_manifests_for_run(
 def run_pipeline(
     config_path: Path,
     *,
-    project_root: Optional[Path] = None,
+    root_path: Path,
     from_stage: Optional[str] = None,
     to_stage: Optional[str] = None,
     resume: bool = False,
@@ -895,28 +886,29 @@ def run_pipeline(
 ) -> int:
     """Execute the selected stages sequentially and stop at the first failure."""
 
-    root = Path(project_root or _default_project_root()).resolve()
+    root_path = root_path.resolve()
     config_file = Path(config_path).expanduser().resolve()
     config = load_config(config_file)
-    selected_names = select_stages(from_stage, to_stage)
-    selected = set(selected_names)
+    stages_name = select_stages(from_stage, to_stage)
+    selected = set(stages_name)
     all_stages = build_stages(
-        config_file, project_root=root, resume=resume,
+        config_file, config, root_path=root_path, resume=resume,
         from_stage=from_stage, to_stage=to_stage,
     )
     fixture_mode = "--fixture-mode" in _stage_by_name(all_stages, "preflight").argv
+
     if run_preflight_checks and not dry_run:
         try:
             validate_manifests_for_run(
                 all_stages, config_file, config.paths.manifests_root,
-                from_stage=from_stage, to_stage=to_stage, resume=resume,
+                stages_name=stages_name, selected_stages=selected,
             )
         except ValueError as error:
             print(str(error))
             return 2
     if run_preflight_checks and not dry_run and "preflight" not in selected:
         preflight_exit = run_preflight(
-            config_file, project_root=root, from_stage=from_stage,
+            config_file, project_root=root_path, from_stage=from_stage,
             to_stage=to_stage, command_runner=command_runner,
             fixture_mode=fixture_mode,
         )
@@ -931,10 +923,10 @@ def run_pipeline(
             print(render_argv(stage.argv))
             continue
         manifest_path = manifest_root / f"{stage.name}.json"
-        started = _utc_now()
+        started = utc_now()
         payload = _manifest_base(
             stage, config_file, resume=resume, dry_run=dry_run,
-            started_at=started, root=root,
+            started_at=started, root=root_path,
             runtime_roots=(config.paths.results_root, config.paths.manifests_root),
         )
         atomic_write_json(payload, manifest_path)
@@ -945,7 +937,7 @@ def run_pipeline(
             exit_code = int(getattr(error, "errno", None) or 1)
             payload["error"] = str(error)
         if exit_code != 0:
-            payload.update(status="failed", ended_at=_utc_now(), exit_code=exit_code)
+            payload.update(status="failed", ended_at=utc_now(), exit_code=exit_code)
             atomic_write_json(payload, manifest_path)
             return exit_code
         try:
@@ -954,13 +946,13 @@ def run_pipeline(
                 VALIDATOR_REGISTRY[stage.name](stage, all_stages)
         except Exception as error:
             payload.update(
-                status="failed", ended_at=_utc_now(), exit_code=1,
+                status="failed", ended_at=utc_now(), exit_code=1,
                 error=f"{type(error).__name__}: {error}",
             )
             atomic_write_json(payload, manifest_path)
             return 1
         payload.update(
-            status="complete", ended_at=_utc_now(), exit_code=0, outputs=outputs
+            status="complete", ended_at=utc_now(), exit_code=0, outputs=outputs
         )
         atomic_write_json(payload, manifest_path)
     return 0
@@ -978,6 +970,7 @@ def _module_main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     return run_preflight(
         args.config,
+        project_root=Path(__file__).resolve().parents[2],
         from_stage=args.from_stage,
         to_stage=args.to_stage,
         fixture_mode=args.fixture_mode,

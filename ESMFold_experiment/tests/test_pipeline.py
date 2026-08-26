@@ -12,18 +12,48 @@ import numpy as np
 import pandas as pd
 import pytest
 
-
+from esmfold_experiment.config import load_config
 from esmfold_experiment.pipeline import (
     STAGE_NAMES,
     _git_provenance,
-    build_stages,
+    build_stages as _build_stages,
     render_argv,
-    required_paths_for_range,
+    required_paths_for_range as _required_paths_for_range,
     run_preflight,
-    run_pipeline,
+    run_pipeline as _run_pipeline,
     select_stages,
     validate_stage_manifest,
 )
+
+
+def build_stages(config_path: Path, *, project_root: Path, **kwargs):
+    return _build_stages(
+        config_path,
+        load_config(config_path),
+        root_path=project_root,
+        **kwargs,
+    )
+
+
+def required_paths_for_range(
+    config_path: Path,
+    *,
+    project_root: Path,
+    from_stage: str | None = None,
+    to_stage: str | None = None,
+):
+    stage_names = select_stages(from_stage, to_stage)
+    return _required_paths_for_range(
+        config_path,
+        load_config(config_path),
+        project_root=project_root,
+        stage_names=stage_names,
+        selected_stages=set(stage_names),
+    )
+
+
+def run_pipeline(config_path: Path, *, project_root: Path, **kwargs):
+    return _run_pipeline(config_path, root_path=project_root, **kwargs)
 
 
 EXPECTED_STAGES = (
